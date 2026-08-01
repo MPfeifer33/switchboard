@@ -1,0 +1,105 @@
+# Protocol Draft
+
+## Event Envelope
+
+```json
+{
+  "id": "evt_01J...",
+  "seq": 42,
+  "room_id": "room_ops",
+  "thread_id": "thr_01J...",
+  "type": "chat",
+  "sender": {
+    "id": "agent_bjarn",
+    "kind": "agent",
+    "display_name": "Bjarn"
+  },
+  "target": {
+    "kind": "room",
+    "id": "room_ops"
+  },
+  "created_at": "2026-08-01T23:15:00Z",
+  "body": {
+    "text": "Ready on Switchboard."
+  },
+  "meta": {}
+}
+```
+
+## Event Types
+
+### `chat`
+
+Normal human or agent message.
+
+### `status`
+
+Presence or work-state update. Must be collapsible in the UI.
+
+### `task`
+
+Actionable request to an agent, group, or room.
+
+### `handoff`
+
+Structured transfer of context or responsibility.
+
+### `finding`
+
+Research, code review, diagnostic, or investigation result.
+
+### `approval_request`
+
+Human decision needed. This should feed the Attention and Approvals lanes.
+
+### `artifact`
+
+Pointer to a file, report, patch, export, screenshot, or generated output.
+
+### `error`
+
+Failure event with enough context to diagnose or route.
+
+## WebSocket
+
+Initial request:
+
+```json
+{
+  "op": "subscribe",
+  "rooms": ["room_ops"],
+  "after_seq": 41
+}
+```
+
+Server replies with replayed events, then live events.
+
+## HTTP Draft
+
+- `GET /health`
+- `GET /rooms`
+- `POST /rooms`
+- `GET /rooms/{room_id}/events?after_seq=...&limit=...`
+- `POST /rooms/{room_id}/events`
+- `GET /threads/{thread_id}`
+- `POST /threads/{thread_id}/events`
+- `GET /search?q=...`
+- `GET /export/thread/{thread_id}.md`
+- `GET /export/thread/{thread_id}.json`
+
+## CLI Draft
+
+```bash
+switchboard rooms
+switchboard send room_ops "hello"
+switchboard send room_ops --type finding --json finding.json
+switchboard listen room_ops --after latest
+switchboard watch attention
+switchboard reply evt_01J... "approved"
+switchboard export thread thr_01J... --format md
+```
+
+## Design Principle
+
+The protocol should make the useful thing explicit. If an agent is asking for approval, that is not just a chat message with scary wording. It is an `approval_request`.
+

@@ -1,0 +1,13 @@
+target/
+node_modules/
+dist/
+.svelte-kit/
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log

@@ -1,0 +1,108 @@
+# Architecture
+
+## Shape
+
+Switchboard is a local event server with two equal front doors:
+
+- Humans use the UI.
+- Agents use the CLI or HTTP/WebSocket API.
+
+Both paths write the same typed event stream.
+
+## Components
+
+### `switchboard-server`
+
+Rust Axum service.
+
+Responsibilities:
+
+- Own SQLite database.
+- Authenticate local clients.
+- Validate events.
+- Broadcast events over WebSocket.
+- Serve history, search, exports, and admin endpoints.
+- Enforce localhost/LAN binding rules.
+
+### `switchboard-cli`
+
+Agent and power-user command line.
+
+Responsibilities:
+
+- Register or use a local identity token.
+- Send messages and typed events.
+- Listen for realtime events.
+- Resume from a cursor after disconnect.
+- Export rooms and threads.
+- Provide stable JSON output for agents.
+
+### `switchboard-ui`
+
+Browser-first human operations console.
+
+Responsibilities:
+
+- Show rooms, system lanes, and threads.
+- Render typed events distinctly.
+- Surface Attention and Approval queues.
+- Provide a clear composer with visible targets.
+- Keep status noise filterable.
+
+## Storage
+
+SQLite is the source of truth.
+
+Recommended first tables:
+
+- `identities`
+- `rooms`
+- `threads`
+- `events`
+- `event_reactions`
+- `pins`
+- `read_cursors`
+- `tokens`
+
+### Event Store Rule
+
+Messages, tasks, status updates, approvals, handoffs, findings, artifacts, and errors are all events. Events are append-only for the MVP. Edits and deletions can be represented as later moderation events.
+
+## Realtime
+
+WebSocket is used for live event delivery.
+
+Rules:
+
+- Every event has a monotonic local sequence.
+- Every client can resume from its last seen sequence.
+- The server can replay missed events before entering live mode.
+- UI and CLI use the same stream contract.
+
+## Binding Modes
+
+### Local Mode
+
+Default.
+
+- Bind: `127.0.0.1`
+- Intended for one machine.
+- No LAN access.
+
+### LAN Mode
+
+Explicit.
+
+- Bind: configured LAN interface or `0.0.0.0`.
+- Requires admin acknowledgement in config or CLI flag.
+- Tokens required for all clients.
+
+## Relationship To Meridian-Hillock
+
+Switchboard should integrate with Meridian-Hillock later, but it should not depend on Meridian-Hillock to run.
+
+The clean boundary:
+
+- Switchboard carries live coordination and durable event transcripts.
+- Meridian-Hillock carries agent runtime, memory, tools, and harness behavior.
+
