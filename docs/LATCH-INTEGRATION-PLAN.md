@@ -9,6 +9,9 @@ Owners: Bjarn architecture/protocol, Helix product/UIX, Mark product direction
 This document defines how Switchboard and Latch should work together without
 collapsing into one product.
 
+History and analytics capture for this integration are tracked in
+`docs/HISTORY-CAPTURE.md`.
+
 The goal:
 
 > Switchboard gives humans and agents a live collaboration room. Latch gives
@@ -519,6 +522,8 @@ latch_promotions (
   summary_event_id TEXT,
   created_by TEXT NOT NULL,
   latch_actor TEXT NOT NULL,
+  target_switchboard_identity_id TEXT,
+  target_latch_actor TEXT,
   created_at TEXT NOT NULL,
   PRIMARY KEY (source_event_id, repo_path, latch_entity_type)
 )

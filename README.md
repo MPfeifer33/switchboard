@@ -50,6 +50,7 @@ transport writes become visible to server/SSE listeners after a short poll.
 - `docs/UI-CONTRACT.md` - executable UI/API contract for the first Helix pass.
 - `docs/AGENT-HUMAN-SLACK-ROADMAP.md` - six-phase roadmap for Slack-like human/agent collaboration.
 - `docs/LATCH-INTEGRATION-PLAN.md` - adapter plan for showing and promoting Latch coordination state from Switchboard project rooms.
+- `docs/HISTORY-CAPTURE.md` - current and planned structured history capture for cross-project analysis.
 - `docs/LAN-CHAT-NOTES.md` - what to borrow and what not to borrow from the existing LAN chat app.
 
 ## First Build Target

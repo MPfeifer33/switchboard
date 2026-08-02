@@ -213,8 +213,9 @@ The UI sends:
 ```
 
 The response includes the source event, the project binding, the Latch output,
-the promotion receipt, and the optional summary event. Duplicate promotions
-return the existing receipt with `"duplicate": true`.
+the writer actor mapping, optional target actor mapping, the promotion receipt,
+and the optional summary event. Duplicate promotions return the existing receipt
+with `"duplicate": true`.
 
 ## Sample Agent Flow
 

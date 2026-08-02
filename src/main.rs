@@ -683,6 +683,8 @@ struct LatchPromotion {
     summary_event_id: Option<String>,
     created_by: String,
     latch_actor: String,
+    target_switchboard_identity_id: Option<String>,
+    target_latch_actor: Option<String>,
     created_at: String,
 }
 
@@ -696,6 +698,8 @@ struct NewLatchPromotion<'a> {
     latch_entity_id: &'a str,
     created_by: &'a str,
     latch_actor: &'a str,
+    target_switchboard_identity_id: Option<&'a str>,
+    target_latch_actor: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -721,6 +725,8 @@ struct PromoteLatchResponse {
     duplicate: bool,
     project: ProjectBinding,
     source_event: SwitchEvent,
+    actor: LatchActorResolution,
+    target_actor: Option<LatchActorResolution>,
     promotion: LatchPromotion,
     latch_output: Value,
     summary_event: Option<SwitchEvent>,
@@ -1454,6 +1460,8 @@ impl Store {
               summary_event_id TEXT,
               created_by TEXT NOT NULL,
               latch_actor TEXT NOT NULL,
+              target_switchboard_identity_id TEXT,
+              target_latch_actor TEXT,
               created_at TEXT NOT NULL,
               PRIMARY KEY (source_event_id, repo_path, latch_entity_type)
             );
@@ -1467,6 +1475,20 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_latch_promotions_room ON latch_promotions(room_id, created_at);
             "#,
         )?;
+        self.ensure_column(
+            "latch_promotions",
+            "source_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.ensure_column("latch_promotions", "source_thread_id", "TEXT")?;
+        self.ensure_column("latch_promotions", "summary_event_id", "TEXT")?;
+        self.ensure_column(
+            "latch_promotions",
+            "latch_actor",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column("latch_promotions", "target_switchboard_identity_id", "TEXT")?;
+        self.ensure_column("latch_promotions", "target_latch_actor", "TEXT")?;
         self.seed_identity("system.switchboard", "system", "Switchboard", "available")?;
         self.seed_identity("agent.local", "agent", "Local Agent", "offline")?;
         self.seed_identity("human.mark", "human", "Mark", "offline")?;
@@ -1479,6 +1501,21 @@ impl Store {
         self.create_room("a2a", Some("A2A"))?;
         self.create_room("incidents", Some("Incidents"))?;
         self.create_room("handoffs", Some("Recent Handoffs"))?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, declaration: &str) -> Result<()> {
+        validate_id(table, "table name")?;
+        validate_id(column, "column name")?;
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !columns.iter().any(|name| name == column) {
+            self.conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+            ))?;
+        }
         Ok(())
     }
 
@@ -1945,6 +1982,28 @@ impl Store {
         })
     }
 
+    fn resolve_promotion_target_actor(
+        &self,
+        binding: &ProjectBinding,
+        source_event: &SwitchEvent,
+        req: &PromoteLatchRequest,
+    ) -> Result<Option<LatchActorResolution>> {
+        if let Some(target_actor) = &req.target_actor {
+            return self
+                .resolve_latch_actor(binding, target_actor, None)
+                .map(Some);
+        }
+        if matches!(
+            source_event.target.kind.as_str(),
+            "agent" | "human" | "service"
+        ) {
+            return self
+                .resolve_latch_actor(binding, &source_event.target.id, None)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
     fn append_event(&self, req: CreateEventRequest) -> Result<SwitchEvent> {
         validate_id(&req.room_id, "room id")?;
         if let Some(thread_id) = &req.thread_id {
@@ -2083,11 +2142,16 @@ impl Store {
             &project.repo_path,
             &latch_entity_type,
         )? {
+            let actor =
+                self.resolve_latch_actor(&project, created_by, req.latch_actor.as_deref())?;
+            let target_actor = promotion_target_resolution(&existing);
             return Ok(PromoteLatchResponse {
                 ok: true,
                 duplicate: true,
                 project,
                 source_event,
+                actor,
+                target_actor,
                 promotion: existing,
                 latch_output: json!({
                     "ok": true,
@@ -2100,7 +2164,19 @@ impl Store {
         }
 
         let actor = self.resolve_latch_actor(&project, created_by, req.latch_actor.as_deref())?;
-        let latch_output = run_latch_promotion(&project, &source_event, &req, &actor.latch_actor)?;
+        let source_sender_actor =
+            self.resolve_latch_actor(&project, &source_event.sender.id, None)?;
+        let target_actor = self.resolve_promotion_target_actor(&project, &source_event, &req)?;
+        let latch_output = run_latch_promotion(
+            &project,
+            &source_event,
+            &req,
+            &actor.latch_actor,
+            &source_sender_actor.latch_actor,
+            target_actor
+                .as_ref()
+                .map(|actor| actor.latch_actor.as_str()),
+        )?;
         let latch_entity_id = extract_latch_entity_id(&latch_output, req.as_type)?;
         let mut promotion = self.insert_latch_promotion(NewLatchPromotion {
             source_event_id: &source_event_id,
@@ -2112,6 +2188,12 @@ impl Store {
             latch_entity_id: &latch_entity_id,
             created_by,
             latch_actor: &actor.latch_actor,
+            target_switchboard_identity_id: target_actor
+                .as_ref()
+                .map(|actor| actor.switchboard_identity_id.as_str()),
+            target_latch_actor: target_actor
+                .as_ref()
+                .map(|actor| actor.latch_actor.as_str()),
         })?;
 
         let summary_result = self.append_event(build_promotion_summary_request(
@@ -2139,6 +2221,8 @@ impl Store {
             duplicate: false,
             project,
             source_event,
+            actor,
+            target_actor,
             promotion,
             latch_output,
             summary_event,
@@ -2153,9 +2237,10 @@ impl Store {
             INSERT INTO latch_promotions (
               source_event_id, source_seq, room_id, source_thread_id, repo_path,
               latch_entity_type, latch_entity_id, summary_event_id,
-              created_by, latch_actor, created_at
+              created_by, latch_actor, target_switchboard_identity_id,
+              target_latch_actor, created_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, ?12)
             "#,
             params![
                 new.source_event_id,
@@ -2167,6 +2252,8 @@ impl Store {
                 new.latch_entity_id,
                 new.created_by,
                 new.latch_actor,
+                new.target_switchboard_identity_id,
+                new.target_latch_actor,
                 created_at
             ],
         )?;
@@ -2211,7 +2298,8 @@ impl Store {
                 r#"
                 SELECT source_event_id, source_seq, room_id, source_thread_id,
                        repo_path, latch_entity_type, latch_entity_id,
-                       summary_event_id, created_by, latch_actor, created_at
+                       summary_event_id, created_by, latch_actor,
+                       target_switchboard_identity_id, target_latch_actor, created_at
                 FROM latch_promotions
                 WHERE source_event_id = ?1 AND repo_path = ?2 AND latch_entity_type = ?3
                 "#,
@@ -2233,7 +2321,8 @@ impl Store {
             r#"
             SELECT source_event_id, source_seq, room_id, source_thread_id,
                    repo_path, latch_entity_type, latch_entity_id,
-                   summary_event_id, created_by, latch_actor, created_at
+                   summary_event_id, created_by, latch_actor,
+                   target_switchboard_identity_id, target_latch_actor, created_at
             FROM latch_promotions
             WHERE (?1 IS NULL OR room_id = ?1)
               AND (?2 IS NULL OR source_event_id = ?2)
@@ -2328,7 +2417,9 @@ fn latch_promotion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LatchPr
         summary_event_id: row.get(7)?,
         created_by: row.get(8)?,
         latch_actor: row.get(9)?,
-        created_at: row.get(10)?,
+        target_switchboard_identity_id: row.get(10)?,
+        target_latch_actor: row.get(11)?,
+        created_at: row.get(12)?,
     })
 }
 
@@ -2644,6 +2735,8 @@ fn run_latch_promotion(
     source_event: &SwitchEvent,
     req: &PromoteLatchRequest,
     latch_actor: &str,
+    source_sender_latch_actor: &str,
+    target_latch_actor: Option<&str>,
 ) -> Result<Value> {
     let source_text = event_text(source_event);
     let title = promotion_title(req.title.as_deref(), &source_text, req.as_type);
@@ -2659,23 +2752,14 @@ fn run_latch_promotion(
 
     match req.as_type {
         LatchPromotionKind::Task => {
-            let target = req
-                .target_actor
-                .clone()
-                .or_else(|| {
-                    if source_event.target.kind == "agent" {
-                        Some(source_event.target.id.clone())
-                    } else {
-                        None
-                    }
-                })
+            let target = target_latch_actor
                 .ok_or_else(|| anyhow!("task promotion requires --to <actor>"))?;
-            validate_id(&target, "task assignee")?;
+            validate_id(target, "task assignee")?;
             args.extend([
                 "task".to_string(),
                 "add".to_string(),
                 "--to".to_string(),
-                target,
+                target.to_string(),
                 "--title".to_string(),
                 title,
                 "--body".to_string(),
@@ -2709,14 +2793,9 @@ fn run_latch_promotion(
                 "--participant".to_string(),
                 latch_actor.to_string(),
             ]);
-            if source_event.sender.id != latch_actor {
-                args.extend(["--participant".to_string(), source_event.sender.id.clone()]);
-            }
-            if source_event.target.kind == "agent"
-                && source_event.target.id != latch_actor
-                && source_event.target.id != source_event.sender.id
-            {
-                args.extend(["--participant".to_string(), source_event.target.id.clone()]);
+            push_unique_arg(&mut args, "--participant", source_sender_latch_actor);
+            if let Some(target) = target_latch_actor {
+                push_unique_arg(&mut args, "--participant", target);
             }
         }
         LatchPromotionKind::Contract => {
@@ -2745,14 +2824,36 @@ fn run_latch_promotion(
                 "--owner".to_string(),
                 latch_actor.to_string(),
             ]);
-            if let Some(target) = &req.target_actor {
+            if let Some(target) = target_latch_actor {
                 validate_id(target, "contract consumer")?;
-                args.extend(["--consumer".to_string(), target.clone()]);
+                args.extend(["--consumer".to_string(), target.to_string()]);
             }
         }
     }
 
     run_latch_json(project, args)
+}
+
+fn push_unique_arg(args: &mut Vec<String>, flag: &str, value: &str) {
+    let exists = args
+        .windows(2)
+        .any(|pair| pair[0] == flag && pair[1] == value);
+    if !exists {
+        args.extend([flag.to_string(), value.to_string()]);
+    }
+}
+
+fn promotion_target_resolution(promotion: &LatchPromotion) -> Option<LatchActorResolution> {
+    let latch_actor = promotion.target_latch_actor.as_ref()?;
+    let identity_id = promotion
+        .target_switchboard_identity_id
+        .as_ref()
+        .unwrap_or(latch_actor);
+    Some(LatchActorResolution {
+        switchboard_identity_id: identity_id.clone(),
+        latch_actor: latch_actor.clone(),
+        mapped: identity_id != latch_actor,
+    })
 }
 
 fn extract_latch_entity_id(value: &Value, kind: LatchPromotionKind) -> Result<String> {
@@ -3940,6 +4041,43 @@ esac
         Ok(path)
     }
 
+    #[cfg(unix)]
+    fn fake_latch_bin_with_log(name: &str, log_path: &FsPath) -> Result<PathBuf> {
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let path = std::env::temp_dir().join(format!("switchboard-fake-latch-{name}-{stamp}.sh"));
+        fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$*" in
+  *" status"*)
+    printf '%s\n' '{{"ok":true,"status":{{"actor":null,"active_claims":[],"tasks":[],"recent_decisions":[],"contracts":[],"hazards":[]}}}}'
+    ;;
+  *"context --for"*)
+    printf '%s\n' '{{"ok":true,"context":{{"actor":"helix","repo":"fake","active_claims":[],"assigned_tasks":[],"recent_decisions":[],"contracts":[],"hazards":[]}}}}'
+    ;;
+  *"task add"*)
+    printf '%s\n' '{{"ok":true,"task":{{"id":"task01","title":"Review project panel","assigned_to":"helix","status":"open"}}}}'
+    ;;
+  *"contract set"*)
+    printf '%s\n' '{{"ok":true,"contract":{{"id":"contract01","name":"ui-context","version":"v1","status":"active"}}}}'
+    ;;
+  *)
+    printf '%s\n' '{{"ok":false,"error":"unexpected fake latch args"}}'
+    exit 1
+    ;;
+esac
+"#,
+                log_path.display()
+            ),
+        )?;
+        let mut perms = fs::metadata(&path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms)?;
+        Ok(path)
+    }
+
     fn agent(id: &str, display_name: &str) -> SenderInfo {
         SenderInfo {
             id: id.to_string(),
@@ -4203,6 +4341,82 @@ esac
         assert_eq!(events[1].meta["latch_ref"]["entity_id"], "task01");
 
         let _ = fs::remove_file(path);
+        let _ = fs::remove_file(latch_bin);
+        let _ = fs::remove_dir_all(repo);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn latch_promotion_maps_target_identity_to_latch_actor() -> Result<()> {
+        let path = temp_db("latch-promotion-target-map");
+        let repo = temp_repo("latch-promotion-target-map-repo")?;
+        let log_path = temp_db("fake-latch-args");
+        let latch_bin = fake_latch_bin_with_log("target-map", &log_path)?;
+        let store = Store::open(&path)?;
+        store.bind_project(BindProjectRequest {
+            room_id: "project.latch".to_string(),
+            repo_path: repo.display().to_string(),
+            latch_bin: Some(latch_bin.display().to_string()),
+            created_by: Some("human.mark".to_string()),
+        })?;
+        store.set_project_actor_mapping(
+            "project.latch",
+            SetActorMappingRequest {
+                switchboard_identity_id: "agent.bjarn".to_string(),
+                latch_actor: "bjarn".to_string(),
+            },
+        )?;
+        store.set_project_actor_mapping(
+            "project.latch",
+            SetActorMappingRequest {
+                switchboard_identity_id: "agent.helix".to_string(),
+                latch_actor: "helix".to_string(),
+            },
+        )?;
+        let source = store.append_event(event_req(
+            "project.latch",
+            "thread-one",
+            "task",
+            agent("agent.bjarn", "Bjarn"),
+            agent_target("agent.helix"),
+            "Please review the Latch panel.",
+        ))?;
+
+        let response = store.promote_latch_event(PromoteLatchRequest {
+            source_event_id: source.id.clone(),
+            room_id: None,
+            as_type: LatchPromotionKind::Task,
+            created_by: Some("agent.bjarn".to_string()),
+            latch_actor: None,
+            target_actor: None,
+            title: Some("Review Latch panel".to_string()),
+            body: None,
+            priority: None,
+            contract_name: None,
+            contract_version: None,
+            contract_format: None,
+        })?;
+
+        assert_eq!(response.actor.latch_actor, "bjarn");
+        let target = response.target_actor.as_ref().expect("target actor");
+        assert_eq!(target.switchboard_identity_id, "agent.helix");
+        assert_eq!(target.latch_actor, "helix");
+        assert!(target.mapped);
+        assert_eq!(
+            response.promotion.target_switchboard_identity_id.as_deref(),
+            Some("agent.helix")
+        );
+        assert_eq!(
+            response.promotion.target_latch_actor.as_deref(),
+            Some("helix")
+        );
+        let logged = fs::read_to_string(&log_path)?;
+        assert!(logged.contains("task add --to helix"));
+        assert!(!logged.contains("task add --to agent.helix"));
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(log_path);
         let _ = fs::remove_file(latch_bin);
         let _ = fs::remove_dir_all(repo);
         Ok(())
