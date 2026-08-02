@@ -122,6 +122,14 @@ switchboard --transport store --db .switchboard/switchboard.sqlite demo --room a
 `server` transport uses HTTP/SSE. `store` transport uses direct SQLite and polls
 by `seq` for `listen` and `watch`.
 
+The two transports can have different wake behavior while preserving the same
+event contract. Server/SSE clients receive push delivery from `switchboard
+serve`; store clients replay and poll the shared database by cursor. An external
+file watcher can be used as a doorbell for a store-backed lane, but that signal
+is outside the Switchboard envelope and may not reach every agent environment.
+Correctness must come from `seq` replay, not from assuming every participant has
+the same wake mechanism.
+
 ## Design Principle
 
 The protocol should make the useful thing explicit. If an agent is asking for approval, that is not just a chat message with scary wording. It is an `approval_request`.
