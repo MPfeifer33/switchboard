@@ -909,7 +909,9 @@ impl Store {
         validate_optional_id(thread_id, "thread id")?;
         validate_optional_id(target_kind, "target kind")?;
         validate_optional_id(target_id, "target id")?;
-        let limit = clamp_limit(limit);
+        if limit < 1 {
+            return Err(anyhow!("event limit must be at least 1"));
+        }
 
         let sql = event_select_sql(
             r#"
@@ -1650,6 +1652,32 @@ mod tests {
         assert_eq!(clamp_limit(0), 1);
         assert_eq!(clamp_limit(50), 50);
         assert_eq!(clamp_limit(5000), 1000);
+        Ok(())
+    }
+
+    #[test]
+    fn store_listing_can_exceed_history_endpoint_cap_for_exports() -> Result<()> {
+        let path = temp_db("export-cap");
+        let store = Store::open(&path)?;
+
+        for i in 0..1001 {
+            store.append_event(event_req(
+                "ops",
+                "large-export",
+                "chat",
+                agent("agent.bjarn", "Bjarn"),
+                TargetInfo {
+                    kind: "room".to_string(),
+                    id: "ops".to_string(),
+                },
+                &format!("export row {i}"),
+            ))?;
+        }
+
+        let events = store.list_events(None, Some("large-export"), None, None, 0, 10_000)?;
+        assert_eq!(events.len(), 1001);
+
+        let _ = fs::remove_file(path);
         Ok(())
     }
 
