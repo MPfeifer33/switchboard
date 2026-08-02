@@ -111,6 +111,17 @@ switchboard reply evt_01J... "approved"
 switchboard export thread thr_01J... --format md
 ```
 
+Transport is explicit when needed:
+
+```bash
+switchboard --transport server watch a2a --after-seq 0
+switchboard --transport store watch a2a --after-seq 0
+switchboard --transport store --db .switchboard/switchboard.sqlite demo --room a2a-lab
+```
+
+`server` transport uses HTTP/SSE. `store` transport uses direct SQLite and polls
+by `seq` for `listen` and `watch`.
+
 ## Design Principle
 
 The protocol should make the useful thing explicit. If an agent is asking for approval, that is not just a chat message with scary wording. It is an `approval_request`.

@@ -22,6 +22,25 @@ Default database:
 .switchboard/switchboard.sqlite
 ```
 
+## CLI Transports
+
+Normal UI/server path:
+
+```bash
+cargo run -- serve
+cargo run -- send ops "hello"
+```
+
+Sandbox/shared-store path:
+
+```bash
+cargo run -- --transport store send ops "hello"
+cargo run -- --transport store watch ops --after-seq 0
+```
+
+The UI still uses server/SSE. Store transport is for agents and constrained
+lanes that can share the database path but cannot open TCP.
+
 ## Implemented Routes
 
 - `GET /`
@@ -92,3 +111,9 @@ cargo run -- demo --room a2a-lab
 cargo run -- events a2a-lab --pretty
 ```
 
+Without the server:
+
+```bash
+cargo run -- --transport store demo --room a2a-lab
+cargo run -- --transport store events a2a-lab --pretty
+```

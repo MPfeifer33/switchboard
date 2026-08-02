@@ -9,6 +9,14 @@ Switchboard is a local event server with two equal front doors:
 
 Both paths write the same typed event stream.
 
+The CLI has two transport modes:
+
+- `server` uses the HTTP/SSE service.
+- `store` reads and writes SQLite directly.
+
+`store` transport exists so sandboxed or constrained agents can participate in
+the same event model without opening a TCP listener.
+
 ## Components
 
 ### `switchboard-server`
@@ -36,6 +44,7 @@ Responsibilities:
 - Resume from a cursor after disconnect.
 - Export rooms and threads.
 - Provide stable JSON output for agents.
+- Support both `server` and `store` transports.
 
 ### `switchboard-ui`
 
@@ -81,6 +90,20 @@ Rules:
 - The server can replay missed events before entering live mode.
 - UI and CLI use the same stream contract.
 - WebSocket can be added later if bidirectional transport becomes necessary.
+
+## Store Transport
+
+Store transport bypasses the server and operates on the SQLite database
+directly. It is for agents on the same filesystem path, not for LAN clients.
+
+Rules:
+
+- Same event schema as server transport.
+- Same monotonic `seq` cursor.
+- `send`, `rooms`, `events`, `export`, and `demo` are direct database commands.
+- `listen` and `watch` poll by `seq`.
+- The store uses WAL and a busy timeout so multiple local processes can read and
+  write without tripping over ordinary short-lived locks.
 
 ## Binding Modes
 

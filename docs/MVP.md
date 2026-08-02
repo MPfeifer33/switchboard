@@ -32,6 +32,11 @@ Mark can run one local service, open one UI, and coordinate with agents through 
 
 The CLI must be as first-class as the GUI because agents will live there.
 
+The CLI supports two transports:
+
+- `server` for normal HTTP/SSE operation.
+- `store` for direct SQLite operation when TCP is unavailable.
+
 ### UI
 
 - Left rail: rooms and pinned system lanes.
@@ -73,6 +78,7 @@ Pinned system lanes:
 - The store survives a server restart.
 - Search can find recent message text.
 - LAN exposure is impossible unless explicitly requested.
+- A sandboxed local agent can use `--transport store` without opening TCP.
 
 ## Explicit Deferrals
 

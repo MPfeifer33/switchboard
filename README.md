@@ -30,6 +30,15 @@ Mark can open one local operations room, see which humans and agents are active,
 
 Switchboard binds to localhost by default. LAN mode must be explicit. Every human device and agent gets a scoped local token. The first trust boundary is "this machine"; the second is "this LAN."
 
+## Transports
+
+Switchboard has two first-class CLI transports:
+
+- `server` - HTTP plus SSE against `switchboard serve`. This is the normal UI and LAN path.
+- `store` - direct SQLite read/write against `--db`. This is for sandboxed agents and local lanes that share a filesystem but cannot open TCP.
+
+Both transports use the same event model and sequence cursor semantics.
+
 ## Project Shape
 
 - `docs/MVP.md` - first working milestone.
@@ -83,6 +92,13 @@ Run the no-human two-agent demo:
 scripts/demo-two-agents.sh
 ```
 
+Run the same no-human demo without TCP, using direct store transport:
+
+```bash
+cargo run -- --transport store demo --room a2a-lab
+cargo run -- --transport store events a2a-lab --pretty
+```
+
 Open the human UI at:
 
 ```text
@@ -93,3 +109,12 @@ The first transport is SSE because it is dependable for CLI listeners and
 browser `EventSource` without adding WebSocket complexity. The protocol keeps
 cursor replay explicit so WebSockets can be added later without changing the
 event store.
+
+Store transport uses polling for `listen` and `watch`:
+
+```bash
+cargo run -- --transport store watch a2a --after-seq 0
+```
+
+It is not LAN transport and it is not push realtime. It is a shared-database
+transport for constrained local agents.

@@ -10,18 +10,19 @@ use axum::{
     Json, Router,
 };
 use chrono::{SecondsFormat, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{stream, Stream, StreamExt};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Error as SqlError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     convert::Infallible,
     fs,
-    io::{self, BufRead, BufReader, IsTerminal, Read},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
+    thread,
     time::Duration,
 };
 use tokio::sync::broadcast;
@@ -29,6 +30,8 @@ use tokio::sync::broadcast;
 const DEFAULT_BIND: &str = "127.0.0.1:7373";
 const DEFAULT_SERVER: &str = "http://127.0.0.1:7373";
 const DEFAULT_DB: &str = ".switchboard/switchboard.sqlite";
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+const SQLITE_OPEN_RETRIES: usize = 12;
 const EVENT_TYPES: &[&str] = &[
     "chat",
     "status",
@@ -47,8 +50,20 @@ struct Args {
     #[arg(long, global = true, default_value = DEFAULT_SERVER)]
     server: String,
 
+    #[arg(long, global = true, default_value = DEFAULT_DB)]
+    db: PathBuf,
+
+    #[arg(long, global = true, value_enum, default_value = "server")]
+    transport: TransportMode,
+
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum TransportMode {
+    Server,
+    Store,
 }
 
 #[derive(Subcommand, Debug)]
@@ -58,10 +73,6 @@ enum Command {
         /// Address to bind. Non-local addresses require --lan.
         #[arg(long, default_value = DEFAULT_BIND)]
         bind: String,
-
-        /// SQLite database path.
-        #[arg(long, default_value = DEFAULT_DB)]
-        db: PathBuf,
 
         /// Allow binding to a LAN-visible address.
         #[arg(long)]
@@ -109,7 +120,7 @@ enum Command {
         room: Option<String>,
 
         /// Replay events after this sequence, then continue live.
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, visible_alias = "after-seq", default_value_t = 0)]
         after: i64,
 
         /// Print human-readable output instead of JSONL.
@@ -122,7 +133,7 @@ enum Command {
         room: Option<String>,
 
         /// Replay events after this sequence, then continue live.
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, visible_alias = "after-seq", default_value_t = 0)]
         after: i64,
     },
     #[command(about = "List known rooms")]
@@ -137,7 +148,7 @@ enum Command {
         room: Option<String>,
 
         /// Return events after this sequence.
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, visible_alias = "after-seq", default_value_t = 0)]
         after: i64,
 
         /// Maximum events to return.
@@ -262,11 +273,11 @@ struct Health {
 fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::Serve { bind, db, lan } => tokio::runtime::Builder::new_multi_thread()
+        Command::Serve { bind, lan } => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .context("failed to create Tokio runtime")?
-            .block_on(serve(bind, db, lan)),
+            .block_on(serve(bind, args.db, lan)),
         Command::Send {
             room,
             text,
@@ -278,7 +289,9 @@ fn main() -> Result<()> {
             to,
             pretty,
         } => cli_send(
+            args.transport,
             &args.server,
+            &args.db,
             room,
             text,
             from_id,
@@ -293,23 +306,31 @@ fn main() -> Result<()> {
             room,
             after,
             pretty,
-        } => cli_listen(&args.server, room, after, pretty),
-        Command::Watch { room, after } => cli_listen(&args.server, room, after, true),
-        Command::Rooms { pretty } => {
-            cli_get_json(&format!("{}/rooms", trim_server(&args.server)), pretty)
+        } => cli_listen(args.transport, &args.server, &args.db, room, after, pretty),
+        Command::Watch { room, after } => {
+            cli_listen(args.transport, &args.server, &args.db, room, after, true)
         }
+        Command::Rooms { pretty } => cli_rooms(args.transport, &args.server, &args.db, pretty),
         Command::Events {
             room,
             after,
             limit,
             pretty,
-        } => cli_events(&args.server, room, after, limit, pretty),
+        } => cli_events(
+            args.transport,
+            &args.server,
+            &args.db,
+            room,
+            after,
+            limit,
+            pretty,
+        ),
         Command::Export {
             thread,
             room,
             format,
-        } => cli_export(&args.server, thread, room, format),
-        Command::Demo { room } => cli_demo(&args.server, room),
+        } => cli_export(args.transport, &args.server, &args.db, thread, room, format),
+        Command::Demo { room } => cli_demo(args.transport, &args.server, &args.db, room),
     }
 }
 
@@ -558,7 +579,23 @@ impl Store {
                 fs::create_dir_all(parent)?;
             }
         }
+        let mut last_error = None;
+        for attempt in 0..SQLITE_OPEN_RETRIES {
+            match Self::open_once(path) {
+                Ok(store) => return Ok(store),
+                Err(err) if is_sqlite_lock(&err) => {
+                    last_error = Some(err);
+                    thread::sleep(sqlite_retry_delay(attempt));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("failed to open SQLite store")))
+    }
+
+    fn open_once(path: &FsPath) -> Result<Self> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let store = Self { conn };
@@ -761,6 +798,20 @@ impl Store {
     }
 }
 
+fn is_sqlite_lock(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SqlError>().is_some_and(|err| {
+        matches!(
+            err,
+            SqlError::SqliteFailure(error, _)
+                if matches!(error.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        )
+    })
+}
+
+fn sqlite_retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis(50 * (attempt as u64 + 1))
+}
+
 fn room_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
     Ok(Room {
         id: row.get(0)?,
@@ -849,7 +900,9 @@ fn validate_id(id: &str, label: &str) -> Result<()> {
 }
 
 fn cli_send(
+    transport: TransportMode,
     server: &str,
+    db_path: &FsPath,
     room: String,
     text_parts: Vec<String>,
     from_id: String,
@@ -860,6 +913,26 @@ fn cli_send(
     to: Option<String>,
     pretty: bool,
 ) -> Result<()> {
+    let req = build_event_request(
+        room, text_parts, from_id, display, kind, event_type, thread, to,
+    )?;
+    let event = match transport {
+        TransportMode::Server => send_event_server(server, req)?,
+        TransportMode::Store => send_event_store(db_path, req)?,
+    };
+    print_event(&event, pretty)
+}
+
+fn build_event_request(
+    room: String,
+    text_parts: Vec<String>,
+    from_id: String,
+    display: Option<String>,
+    kind: String,
+    event_type: String,
+    thread: Option<String>,
+    to: Option<String>,
+) -> Result<CreateEventRequest> {
     let text = read_text(text_parts)?;
     let display_name = display.unwrap_or_else(|| from_id.clone());
     let target = to
@@ -871,7 +944,7 @@ fn cli_send(
             kind: "room".to_string(),
             id: room.clone(),
         });
-    let req = CreateEventRequest {
+    Ok(CreateEventRequest {
         room_id: room,
         thread_id: thread,
         event_type: Some(event_type),
@@ -884,18 +957,39 @@ fn cli_send(
         body: Some(json!({ "text": text })),
         meta: Some(json!({ "client": "switchboard-cli" })),
         text: None,
-    };
+    })
+}
+
+fn send_event_server(server: &str, req: CreateEventRequest) -> Result<SwitchEvent> {
     let client = reqwest::blocking::Client::new();
-    let event: SwitchEvent = client
+    Ok(client
         .post(format!("{}/events", trim_server(server)))
         .json(&req)
         .send()?
         .error_for_status()?
-        .json()?;
-    print_event(&event, pretty)
+        .json()?)
 }
 
-fn cli_listen(server: &str, room: Option<String>, after: i64, pretty: bool) -> Result<()> {
+fn send_event_store(db_path: &FsPath, req: CreateEventRequest) -> Result<SwitchEvent> {
+    let store = Store::open(db_path)?;
+    store.append_event(req)
+}
+
+fn cli_listen(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    room: Option<String>,
+    after: i64,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => cli_listen_server(server, room, after, pretty),
+        TransportMode::Store => cli_listen_store(db_path, room, after, pretty),
+    }
+}
+
+fn cli_listen_server(server: &str, room: Option<String>, after: i64, pretty: bool) -> Result<()> {
     let mut url = format!("{}/stream?after_seq={}", trim_server(server), after);
     if let Some(room) = room {
         url.push_str("&room_id=");
@@ -926,18 +1020,57 @@ fn cli_listen(server: &str, room: Option<String>, after: i64, pretty: bool) -> R
     Ok(())
 }
 
+fn cli_listen_store(
+    db_path: &FsPath,
+    room: Option<String>,
+    after: i64,
+    pretty: bool,
+) -> Result<()> {
+    let store = Store::open(db_path)?;
+    let mut last_seq = after;
+    loop {
+        let events = store.list_events(room.as_deref(), None, last_seq, 100)?;
+        let saw_events = !events.is_empty();
+        for event in events {
+            last_seq = event.seq;
+            print_event(&event, pretty)?;
+        }
+        io::stdout().flush()?;
+        thread::sleep(Duration::from_millis(if saw_events { 250 } else { 750 }));
+    }
+}
+
+fn cli_rooms(transport: TransportMode, server: &str, db_path: &FsPath, pretty: bool) -> Result<()> {
+    match transport {
+        TransportMode::Server => cli_get_json(&format!("{}/rooms", trim_server(server)), pretty),
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            let rooms = store.list_rooms()?;
+            print_json(&rooms, pretty)
+        }
+    }
+}
+
 fn cli_get_json(url: &str, pretty: bool) -> Result<()> {
     let value: Value = reqwest::blocking::get(url)?.error_for_status()?.json()?;
     print_json_value(&value, pretty)
 }
 
 fn cli_events(
+    transport: TransportMode,
     server: &str,
+    db_path: &FsPath,
     room: Option<String>,
     after: i64,
     limit: i64,
     pretty: bool,
 ) -> Result<()> {
+    if transport == TransportMode::Store {
+        let store = Store::open(db_path)?;
+        let events = store.list_events(room.as_deref(), None, after, limit)?;
+        return print_json(&events, pretty);
+    }
+
     let mut url = format!(
         "{}/events?after_seq={}&limit={}",
         trim_server(server),
@@ -952,11 +1085,17 @@ fn cli_events(
 }
 
 fn cli_export(
+    transport: TransportMode,
     server: &str,
+    db_path: &FsPath,
     thread: Option<String>,
     room: Option<String>,
     format: String,
 ) -> Result<()> {
+    if transport == TransportMode::Store {
+        return cli_export_store(db_path, thread, room, format);
+    }
+
     let base = trim_server(server);
     let url = match (thread, room, format.as_str()) {
         (Some(thread), None, "md") => format!("{base}/export/thread/{}/md", url_encode(&thread)),
@@ -985,7 +1124,39 @@ fn cli_export(
     Ok(())
 }
 
-fn cli_demo(server: &str, room: String) -> Result<()> {
+fn cli_export_store(
+    db_path: &FsPath,
+    thread: Option<String>,
+    room: Option<String>,
+    format: String,
+) -> Result<()> {
+    let store = Store::open(db_path)?;
+    match (thread, room, format.as_str()) {
+        (Some(thread), None, "md") => {
+            print!("{}", store.export_markdown(None, Some(&thread))?);
+            Ok(())
+        }
+        (Some(thread), None, "json") => {
+            let events = store.list_events(None, Some(&thread), 0, 10_000)?;
+            print_json(&events, false)
+        }
+        (None, Some(room), "json") => {
+            let events = store.list_events(Some(&room), None, 0, 10_000)?;
+            print_json(&events, false)
+        }
+        (Some(thread), None, other) => Err(anyhow!(
+            "unsupported thread export format `{other}`; use md or json for thread {thread}"
+        )),
+        (None, Some(room), other) => Err(anyhow!(
+            "unsupported room export format `{other}`; use json for room {room}"
+        )),
+        _ => Err(anyhow!(
+            "choose exactly one export target: --thread <id> or --room <id>"
+        )),
+    }
+}
+
+fn cli_demo(transport: TransportMode, server: &str, db_path: &FsPath, room: String) -> Result<()> {
     let messages = [
         (
             "agent.bjarn",
@@ -1012,7 +1183,9 @@ fn cli_demo(server: &str, room: String) -> Result<()> {
 
     for (from, display, event_type, target, text) in messages {
         cli_send(
+            transport,
             server,
+            db_path,
             room.clone(),
             vec![text.to_string()],
             from.to_string(),
@@ -1054,6 +1227,15 @@ fn print_event(event: &SwitchEvent, pretty: bool) -> Result<()> {
         );
     } else {
         println!("{}", serde_json::to_string(event)?);
+    }
+    Ok(())
+}
+
+fn print_json<T: Serialize>(value: &T, pretty: bool) -> Result<()> {
+    if pretty {
+        println!("{}", serde_json::to_string_pretty(value)?);
+    } else {
+        println!("{}", serde_json::to_string(value)?);
     }
     Ok(())
 }
@@ -1189,6 +1371,40 @@ mod tests {
         assert!(md.contains("# Thread `thread-alpha`"));
         assert!(md.contains("[handoff] Bjarn"));
         assert!(md.contains("Contract is ready for UI pass."));
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn store_transport_helper_appends_same_cli_event_shape() -> Result<()> {
+        let path = temp_db("store-transport");
+        let req = build_event_request(
+            "a2a-lab".to_string(),
+            vec!["hello through the store".to_string()],
+            "agent.bjarn".to_string(),
+            Some("Bjarn".to_string()),
+            "agent".to_string(),
+            "chat".to_string(),
+            Some("store-thread".to_string()),
+            Some("agent.helix".to_string()),
+        )?;
+
+        let event = send_event_store(&path, req)?;
+        assert_eq!(event.seq, 1);
+        assert_eq!(event.room_id, "a2a-lab");
+        assert_eq!(event.thread_id.as_deref(), Some("store-thread"));
+        assert_eq!(event.sender.id, "agent.bjarn");
+        assert_eq!(event.target.id, "agent.helix");
+        assert_eq!(
+            event.body.get("text").and_then(Value::as_str),
+            Some("hello through the store")
+        );
+
+        let store = Store::open(&path)?;
+        let replay = store.list_events(Some("a2a-lab"), Some("store-thread"), 0, 10)?;
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].id, event.id);
 
         let _ = fs::remove_file(path);
         Ok(())
