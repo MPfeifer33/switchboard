@@ -259,11 +259,14 @@ struct Health {
     db_path: String,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::Serve { bind, db, lan } => serve(bind, db, lan).await,
+        Command::Serve { bind, db, lan } => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("failed to create Tokio runtime")?
+            .block_on(serve(bind, db, lan)),
         Command::Send {
             room,
             text,
