@@ -123,6 +123,18 @@ enum Command {
         #[arg(long, visible_alias = "after-seq", default_value_t = 0)]
         after: i64,
 
+        /// Filter to one thread id.
+        #[arg(long)]
+        thread: Option<String>,
+
+        /// Filter to events addressed to this target id, such as agent.bjarn.
+        #[arg(long = "for", visible_alias = "target")]
+        for_id: Option<String>,
+
+        /// Target kind for --for filters.
+        #[arg(long, default_value = "agent")]
+        target_kind: String,
+
         /// Print human-readable output instead of JSONL.
         #[arg(long)]
         pretty: bool,
@@ -135,6 +147,18 @@ enum Command {
         /// Replay events after this sequence, then continue live.
         #[arg(long, visible_alias = "after-seq", default_value_t = 0)]
         after: i64,
+
+        /// Filter to one thread id.
+        #[arg(long)]
+        thread: Option<String>,
+
+        /// Filter to events addressed to this target id, such as agent.bjarn.
+        #[arg(long = "for", visible_alias = "target")]
+        for_id: Option<String>,
+
+        /// Target kind for --for filters.
+        #[arg(long, default_value = "agent")]
+        target_kind: String,
     },
     #[command(about = "List known rooms")]
     Rooms {
@@ -154,6 +178,18 @@ enum Command {
         /// Maximum events to return.
         #[arg(long, default_value_t = 100)]
         limit: i64,
+
+        /// Filter to one thread id.
+        #[arg(long)]
+        thread: Option<String>,
+
+        /// Filter to events addressed to this target id, such as agent.bjarn.
+        #[arg(long = "for", visible_alias = "target")]
+        for_id: Option<String>,
+
+        /// Target kind for --for filters.
+        #[arg(long, default_value = "agent")]
+        target_kind: String,
 
         /// Pretty-print JSON.
         #[arg(long)]
@@ -251,6 +287,8 @@ struct CreateEventRequest {
 struct EventsQuery {
     room_id: Option<String>,
     thread_id: Option<String>,
+    target_kind: Option<String>,
+    target_id: Option<String>,
     after_seq: Option<i64>,
     limit: Option<i64>,
 }
@@ -259,6 +297,8 @@ struct EventsQuery {
 struct StreamQuery {
     room_id: Option<String>,
     thread_id: Option<String>,
+    target_kind: Option<String>,
+    target_id: Option<String>,
     after_seq: Option<i64>,
 }
 
@@ -305,16 +345,46 @@ fn main() -> Result<()> {
         Command::Listen {
             room,
             after,
+            thread,
+            for_id,
+            target_kind,
             pretty,
-        } => cli_listen(args.transport, &args.server, &args.db, room, after, pretty),
-        Command::Watch { room, after } => {
-            cli_listen(args.transport, &args.server, &args.db, room, after, true)
-        }
+        } => cli_listen(
+            args.transport,
+            &args.server,
+            &args.db,
+            room,
+            after,
+            thread,
+            for_id,
+            target_kind,
+            pretty,
+        ),
+        Command::Watch {
+            room,
+            after,
+            thread,
+            for_id,
+            target_kind,
+        } => cli_listen(
+            args.transport,
+            &args.server,
+            &args.db,
+            room,
+            after,
+            thread,
+            for_id,
+            target_kind,
+            true,
+        ),
         Command::Rooms { pretty } => cli_rooms(args.transport, &args.server, &args.db, pretty),
         Command::Events {
             room,
             after,
             limit,
+            thread,
+            for_id,
+            target_kind,
             pretty,
         } => cli_events(
             args.transport,
@@ -323,6 +393,9 @@ fn main() -> Result<()> {
             room,
             after,
             limit,
+            thread,
+            for_id,
+            target_kind,
             pretty,
         ),
         Command::Export {
@@ -357,6 +430,7 @@ async fn serve(bind: String, db_path: PathBuf, lan: bool) -> Result<()> {
             "lan".to_string()
         },
     };
+    tokio::spawn(poll_store_for_broadcasts(state.clone(), latest_seq));
 
     let app = Router::new()
         .route("/", get(ui_index))
@@ -424,9 +498,16 @@ async fn create_room(
 
 async fn list_events(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
     let after = q.after_seq.unwrap_or(0);
-    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let limit = clamp_limit(q.limit.unwrap_or(100));
     with_store(&state, |store| {
-        store.list_events(q.room_id.as_deref(), q.thread_id.as_deref(), after, limit)
+        store.list_events(
+            q.room_id.as_deref(),
+            q.thread_id.as_deref(),
+            q.target_kind.as_deref(),
+            q.target_id.as_deref(),
+            after,
+            limit,
+        )
     })
     .map(Json)
     .into_response()
@@ -440,8 +521,29 @@ async fn create_event(
         ApiResult::Ok(event) => event,
         ApiResult::Err(status, msg) => return (status, msg).into_response(),
     };
-    let _ = state.tx.send(event.clone());
     Json(event).into_response()
+}
+
+async fn poll_store_for_broadcasts(state: AppState, mut last_seq: i64) {
+    loop {
+        let saw_events = broadcast_new_events(&state, &mut last_seq, 100)
+            .map(|count| count > 0)
+            .unwrap_or(false);
+        tokio::time::sleep(Duration::from_millis(if saw_events { 50 } else { 250 })).await;
+    }
+}
+
+fn broadcast_new_events(state: &AppState, last_seq: &mut i64, limit: i64) -> Result<usize> {
+    let events = match state.store.lock() {
+        Ok(store) => store.list_events(None, None, None, None, *last_seq, limit)?,
+        Err(_) => return Err(anyhow!("store lock poisoned")),
+    };
+    let count = events.len();
+    for event in events {
+        *last_seq = event.seq;
+        let _ = state.tx.send(event);
+    }
+    Ok(count)
 }
 
 async fn stream_events(
@@ -449,24 +551,53 @@ async fn stream_events(
     Query(q): Query<StreamQuery>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let after = q.after_seq.unwrap_or(0);
+    let rx = state.tx.subscribe();
     let replay = match state.store.lock() {
         Ok(store) => store
-            .list_events(q.room_id.as_deref(), q.thread_id.as_deref(), after, 1000)
+            .list_events(
+                q.room_id.as_deref(),
+                q.thread_id.as_deref(),
+                q.target_kind.as_deref(),
+                q.target_id.as_deref(),
+                after,
+                1000,
+            )
             .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
+    let max_replay_seq = replay.last().map(|event| event.seq).unwrap_or(after);
 
     let replay_stream = stream::iter(replay.into_iter().map(sse_from_event));
     let live_room = q.room_id.clone();
     let live_thread = q.thread_id.clone();
-    let rx = state.tx.subscribe();
+    let live_target_kind = q.target_kind.clone();
+    let live_target_id = q.target_id.clone();
     let live_stream = stream::unfold(
-        (rx, live_room, live_thread),
-        |(mut rx, room, thread)| async move {
+        (
+            rx,
+            live_room,
+            live_thread,
+            live_target_kind,
+            live_target_id,
+            max_replay_seq,
+        ),
+        |(mut rx, room, thread, target_kind, target_id, max_replay_seq)| async move {
             loop {
                 match rx.recv().await {
-                    Ok(event) if event_matches(&event, room.as_deref(), thread.as_deref()) => {
-                        return Some((sse_from_event(event), (rx, room, thread)));
+                    Ok(event)
+                        if live_event_matches(
+                            &event,
+                            room.as_deref(),
+                            thread.as_deref(),
+                            target_kind.as_deref(),
+                            target_id.as_deref(),
+                            max_replay_seq,
+                        ) =>
+                    {
+                        return Some((
+                            sse_from_event(event),
+                            (rx, room, thread, target_kind, target_id, max_replay_seq),
+                        ));
                     }
                     Ok(_) => continue,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -507,7 +638,7 @@ async fn export_thread_json(
     Path(thread_id): Path<String>,
 ) -> Response {
     with_store(&state, |store| {
-        store.list_events(None, Some(&thread_id), 0, 10_000)
+        store.list_events(None, Some(&thread_id), None, None, 0, 10_000)
     })
     .map(Json)
     .into_response()
@@ -515,7 +646,7 @@ async fn export_thread_json(
 
 async fn export_room_json(State(state): State<AppState>, Path(room_id): Path<String>) -> Response {
     with_store(&state, |store| {
-        store.list_events(Some(&room_id), None, 0, 10_000)
+        store.list_events(Some(&room_id), None, None, None, 0, 10_000)
     })
     .map(Json)
     .into_response()
@@ -529,10 +660,29 @@ fn sse_from_event(event: SwitchEvent) -> Result<SseEvent, Infallible> {
         .data(data))
 }
 
-fn event_matches(event: &SwitchEvent, room: Option<&str>, thread: Option<&str>) -> bool {
+fn event_matches(
+    event: &SwitchEvent,
+    room: Option<&str>,
+    thread: Option<&str>,
+    target_kind: Option<&str>,
+    target_id: Option<&str>,
+) -> bool {
     let room_ok = room.map_or(true, |room| event.room_id == room);
     let thread_ok = thread.map_or(true, |thread| event.thread_id.as_deref() == Some(thread));
-    room_ok && thread_ok
+    let target_kind_ok = target_kind.map_or(true, |kind| event.target.kind == kind);
+    let target_id_ok = target_id.map_or(true, |id| event.target.id == id);
+    room_ok && thread_ok && target_kind_ok && target_id_ok
+}
+
+fn live_event_matches(
+    event: &SwitchEvent,
+    room: Option<&str>,
+    thread: Option<&str>,
+    target_kind: Option<&str>,
+    target_id: Option<&str>,
+    max_replay_seq: i64,
+) -> bool {
+    event.seq > max_replay_seq && event_matches(event, room, thread, target_kind, target_id)
 }
 
 enum ApiResult<T> {
@@ -629,6 +779,7 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS idx_events_room_seq ON events(room_id, seq);
             CREATE INDEX IF NOT EXISTS idx_events_thread_seq ON events(thread_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_events_target_seq ON events(target_kind, target_id, seq);
             "#,
         )?;
         self.create_room("ops", Some("Operations"))?;
@@ -749,39 +900,37 @@ impl Store {
         &self,
         room_id: Option<&str>,
         thread_id: Option<&str>,
+        target_kind: Option<&str>,
+        target_id: Option<&str>,
         after_seq: i64,
         limit: i64,
     ) -> Result<Vec<SwitchEvent>> {
-        let (sql, values): (&str, Vec<String>) = match (room_id, thread_id) {
-            (Some(room), Some(thread)) => (
-                "WHERE seq > ?1 AND room_id = ?2 AND thread_id = ?3 ORDER BY seq LIMIT ?4",
-                vec![room.to_string(), thread.to_string()],
-            ),
-            (Some(room), None) => (
-                "WHERE seq > ?1 AND room_id = ?2 ORDER BY seq LIMIT ?3",
-                vec![room.to_string()],
-            ),
-            (None, Some(thread)) => (
-                "WHERE seq > ?1 AND thread_id = ?2 ORDER BY seq LIMIT ?3",
-                vec![thread.to_string()],
-            ),
-            (None, None) => ("WHERE seq > ?1 ORDER BY seq LIMIT ?2", vec![]),
-        };
+        validate_optional_id(room_id, "room id")?;
+        validate_optional_id(thread_id, "thread id")?;
+        validate_optional_id(target_kind, "target kind")?;
+        validate_optional_id(target_id, "target id")?;
+        let limit = clamp_limit(limit);
 
-        let mut stmt = self.conn.prepare(event_select_sql(sql).as_str())?;
-        let rows = match values.as_slice() {
-            [room, thread] => {
-                stmt.query_map(params![after_seq, room, thread, limit], event_from_row)?
-            }
-            [one] => stmt.query_map(params![after_seq, one, limit], event_from_row)?,
-            [] => stmt.query_map(params![after_seq, limit], event_from_row)?,
-            _ => unreachable!(),
-        };
+        let sql = event_select_sql(
+            r#"
+            WHERE seq > ?1
+              AND (?2 IS NULL OR room_id = ?2)
+              AND (?3 IS NULL OR thread_id = ?3)
+              AND (?4 IS NULL OR target_kind = ?4)
+              AND (?5 IS NULL OR target_id = ?5)
+            ORDER BY seq LIMIT ?6
+            "#,
+        );
+        let mut stmt = self.conn.prepare(sql.as_str())?;
+        let rows = stmt.query_map(
+            params![after_seq, room_id, thread_id, target_kind, target_id, limit],
+            event_from_row,
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     fn export_markdown(&self, room_id: Option<&str>, thread_id: Option<&str>) -> Result<String> {
-        let events = self.list_events(room_id, thread_id, 0, 10_000)?;
+        let events = self.list_events(room_id, thread_id, None, None, 0, 10_000)?;
         let title = thread_id
             .map(|id| format!("Thread `{id}`"))
             .or_else(|| room_id.map(|id| format!("Room `{id}`")))
@@ -899,6 +1048,17 @@ fn validate_id(id: &str, label: &str) -> Result<()> {
     }
 }
 
+fn validate_optional_id(id: Option<&str>, label: &str) -> Result<()> {
+    if let Some(id) = id {
+        validate_id(id, label)?;
+    }
+    Ok(())
+}
+
+fn clamp_limit(limit: i64) -> i64 {
+    limit.clamp(1, 1000)
+}
+
 fn cli_send(
     transport: TransportMode,
     server: &str,
@@ -981,20 +1141,40 @@ fn cli_listen(
     db_path: &FsPath,
     room: Option<String>,
     after: i64,
+    thread: Option<String>,
+    for_id: Option<String>,
+    target_kind: String,
     pretty: bool,
 ) -> Result<()> {
     match transport {
-        TransportMode::Server => cli_listen_server(server, room, after, pretty),
-        TransportMode::Store => cli_listen_store(db_path, room, after, pretty),
+        TransportMode::Server => {
+            cli_listen_server(server, room, after, thread, for_id, target_kind, pretty)
+        }
+        TransportMode::Store => {
+            cli_listen_store(db_path, room, after, thread, for_id, target_kind, pretty)
+        }
     }
 }
 
-fn cli_listen_server(server: &str, room: Option<String>, after: i64, pretty: bool) -> Result<()> {
+fn cli_listen_server(
+    server: &str,
+    room: Option<String>,
+    after: i64,
+    thread: Option<String>,
+    for_id: Option<String>,
+    target_kind: String,
+    pretty: bool,
+) -> Result<()> {
     let mut url = format!("{}/stream?after_seq={}", trim_server(server), after);
     if let Some(room) = room {
         url.push_str("&room_id=");
         url.push_str(&url_encode(&room));
     }
+    if let Some(thread) = thread {
+        url.push_str("&thread_id=");
+        url.push_str(&url_encode(&thread));
+    }
+    append_target_filter_query(&mut url, for_id.as_deref(), &target_kind);
 
     let response = reqwest::blocking::Client::new()
         .get(url)
@@ -1024,12 +1204,23 @@ fn cli_listen_store(
     db_path: &FsPath,
     room: Option<String>,
     after: i64,
+    thread: Option<String>,
+    for_id: Option<String>,
+    target_kind: String,
     pretty: bool,
 ) -> Result<()> {
     let store = Store::open(db_path)?;
     let mut last_seq = after;
+    let target_kind = target_kind_for_filter(for_id.as_deref(), &target_kind);
     loop {
-        let events = store.list_events(room.as_deref(), None, last_seq, 100)?;
+        let events = store.list_events(
+            room.as_deref(),
+            thread.as_deref(),
+            target_kind,
+            for_id.as_deref(),
+            last_seq,
+            100,
+        )?;
         let saw_events = !events.is_empty();
         for event in events {
             last_seq = event.seq;
@@ -1063,11 +1254,23 @@ fn cli_events(
     room: Option<String>,
     after: i64,
     limit: i64,
+    thread: Option<String>,
+    for_id: Option<String>,
+    target_kind: String,
     pretty: bool,
 ) -> Result<()> {
+    let limit = clamp_limit(limit);
     if transport == TransportMode::Store {
         let store = Store::open(db_path)?;
-        let events = store.list_events(room.as_deref(), None, after, limit)?;
+        let target_kind = target_kind_for_filter(for_id.as_deref(), &target_kind);
+        let events = store.list_events(
+            room.as_deref(),
+            thread.as_deref(),
+            target_kind,
+            for_id.as_deref(),
+            after,
+            limit,
+        )?;
         return print_json(&events, pretty);
     }
 
@@ -1081,6 +1284,11 @@ fn cli_events(
         url.push_str("&room_id=");
         url.push_str(&url_encode(&room));
     }
+    if let Some(thread) = thread {
+        url.push_str("&thread_id=");
+        url.push_str(&url_encode(&thread));
+    }
+    append_target_filter_query(&mut url, for_id.as_deref(), &target_kind);
     cli_get_json(&url, pretty)
 }
 
@@ -1137,11 +1345,11 @@ fn cli_export_store(
             Ok(())
         }
         (Some(thread), None, "json") => {
-            let events = store.list_events(None, Some(&thread), 0, 10_000)?;
+            let events = store.list_events(None, Some(&thread), None, None, 0, 10_000)?;
             print_json(&events, false)
         }
         (None, Some(room), "json") => {
-            let events = store.list_events(Some(&room), None, 0, 10_000)?;
+            let events = store.list_events(Some(&room), None, None, None, 0, 10_000)?;
             print_json(&events, false)
         }
         (Some(thread), None, other) => Err(anyhow!(
@@ -1253,6 +1461,19 @@ fn trim_server(server: &str) -> String {
     server.trim_end_matches('/').to_string()
 }
 
+fn append_target_filter_query(url: &mut String, for_id: Option<&str>, target_kind: &str) {
+    if let Some(for_id) = for_id {
+        url.push_str("&target_kind=");
+        url.push_str(&url_encode(target_kind));
+        url.push_str("&target_id=");
+        url.push_str(&url_encode(for_id));
+    }
+}
+
+fn target_kind_for_filter<'a>(for_id: Option<&str>, target_kind: &'a str) -> Option<&'a str> {
+    for_id.map(|_| target_kind)
+}
+
 fn url_encode(value: &str) -> String {
     value
         .bytes()
@@ -1334,17 +1555,184 @@ mod tests {
         assert_eq!(first.seq + 1, second.seq);
         assert_eq!(store.latest_seq()?, second.seq);
 
-        let replay = store.list_events(Some("a2a-lab"), Some("switchboard-demo"), 0, 10)?;
+        let replay =
+            store.list_events(Some("a2a-lab"), Some("switchboard-demo"), None, None, 0, 10)?;
         assert_eq!(replay.len(), 2);
         assert_eq!(replay[0].event_type, "task");
         assert_eq!(replay[1].event_type, "finding");
         assert_eq!(replay[0].target.id, "agent.helix");
         assert_eq!(replay[1].target.id, "agent.bjarn");
 
-        let after_first =
-            store.list_events(Some("a2a-lab"), Some("switchboard-demo"), first.seq, 10)?;
+        let after_first = store.list_events(
+            Some("a2a-lab"),
+            Some("switchboard-demo"),
+            None,
+            None,
+            first.seq,
+            10,
+        )?;
         assert_eq!(after_first.len(), 1);
         assert_eq!(after_first[0].seq, second.seq);
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn target_filter_reads_strict_agent_inbox() -> Result<()> {
+        let path = temp_db("target-filter");
+        let store = Store::open(&path)?;
+
+        store.append_event(event_req(
+            "a2a",
+            "inbox-check",
+            "task",
+            agent("agent.bjarn", "Bjarn"),
+            agent_target("agent.helix"),
+            "Helix, please review the UI contract.",
+        ))?;
+        let bjarn_event = store.append_event(event_req(
+            "a2a",
+            "inbox-check",
+            "finding",
+            agent("agent.helix", "Helix"),
+            agent_target("agent.bjarn"),
+            "Bjarn, target filtering should make this easy to see.",
+        ))?;
+        store.append_event(event_req(
+            "a2a",
+            "inbox-check",
+            "handoff",
+            agent("agent.nix", "Nix"),
+            TargetInfo {
+                kind: "room".to_string(),
+                id: "a2a".to_string(),
+            },
+            "Room-visible handoff, not part of Bjarn's strict inbox.",
+        ))?;
+        let other_thread = store.append_event(event_req(
+            "a2a",
+            "other-thread",
+            "task",
+            agent("agent.nix", "Nix"),
+            agent_target("agent.bjarn"),
+            "Bjarn, this is for you, but not in the inbox-check thread.",
+        ))?;
+
+        let inbox =
+            store.list_events(Some("a2a"), None, Some("agent"), Some("agent.bjarn"), 0, 10)?;
+
+        assert_eq!(inbox.len(), 2);
+        assert_eq!(inbox[0].seq, bjarn_event.seq);
+        assert_eq!(inbox[0].target.kind, "agent");
+        assert_eq!(inbox[0].target.id, "agent.bjarn");
+        assert_eq!(inbox[1].seq, other_thread.seq);
+
+        let thread_inbox = store.list_events(
+            Some("a2a"),
+            Some("inbox-check"),
+            Some("agent"),
+            Some("agent.bjarn"),
+            0,
+            10,
+        )?;
+
+        assert_eq!(thread_inbox.len(), 1);
+        assert_eq!(thread_inbox[0].seq, bjarn_event.seq);
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn store_event_limits_are_clamped_like_server_limits() -> Result<()> {
+        assert_eq!(clamp_limit(-20), 1);
+        assert_eq!(clamp_limit(0), 1);
+        assert_eq!(clamp_limit(50), 50);
+        assert_eq!(clamp_limit(5000), 1000);
+        Ok(())
+    }
+
+    #[test]
+    fn live_stream_predicate_skips_replayed_seq_and_keeps_filters() -> Result<()> {
+        let path = temp_db("live-predicate");
+        let store = Store::open(&path)?;
+
+        let replayed = store.append_event(event_req(
+            "a2a",
+            "race-check",
+            "task",
+            agent("agent.bjarn", "Bjarn"),
+            agent_target("agent.helix"),
+            "This event was already included in replay.",
+        ))?;
+        let live = store.append_event(event_req(
+            "a2a",
+            "race-check",
+            "finding",
+            agent("agent.helix", "Helix"),
+            agent_target("agent.bjarn"),
+            "This event arrived after replay.",
+        ))?;
+
+        assert!(!live_event_matches(
+            &replayed,
+            Some("a2a"),
+            Some("race-check"),
+            Some("agent"),
+            Some("agent.helix"),
+            replayed.seq
+        ));
+        assert!(live_event_matches(
+            &live,
+            Some("a2a"),
+            Some("race-check"),
+            Some("agent"),
+            Some("agent.bjarn"),
+            replayed.seq
+        ));
+        assert!(!live_event_matches(
+            &live,
+            Some("ops"),
+            Some("race-check"),
+            Some("agent"),
+            Some("agent.bjarn"),
+            replayed.seq
+        ));
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn store_tail_broadcasts_external_store_writes() -> Result<()> {
+        let path = temp_db("store-tail");
+        let server_store = Store::open(&path)?;
+        let (tx, mut rx) = broadcast::channel(16);
+        let state = AppState {
+            store: Arc::new(Mutex::new(server_store)),
+            tx,
+            db_path: path.clone(),
+            bind_mode: "local".to_string(),
+        };
+
+        let external_store = Store::open(&path)?;
+        let written = external_store.append_event(event_req(
+            "a2a",
+            "store-tail",
+            "finding",
+            agent("agent.nix", "Nix"),
+            agent_target("agent.bjarn"),
+            "Store transport write should become visible to SSE listeners.",
+        ))?;
+
+        let mut last_seq = 0;
+        assert_eq!(broadcast_new_events(&state, &mut last_seq, 100)?, 1);
+        assert_eq!(last_seq, written.seq);
+        let received = rx.try_recv()?;
+        assert_eq!(received.seq, written.seq);
+        assert_eq!(received.target.id, "agent.bjarn");
+        assert_eq!(broadcast_new_events(&state, &mut last_seq, 100)?, 0);
 
         let _ = fs::remove_file(path);
         Ok(())
@@ -1402,7 +1790,7 @@ mod tests {
         );
 
         let store = Store::open(&path)?;
-        let replay = store.list_events(Some("a2a-lab"), Some("store-thread"), 0, 10)?;
+        let replay = store.list_events(Some("a2a-lab"), Some("store-thread"), None, None, 0, 10)?;
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].id, event.id);
 

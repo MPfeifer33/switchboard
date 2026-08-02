@@ -86,9 +86,9 @@ later if bidirectional transport becomes worth the dependency and complexity.
 - `GET /health`
 - `GET /rooms`
 - `POST /rooms`
-- `GET /events?room_id=...&after_seq=...&limit=...`
+- `GET /events?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...&limit=...`
 - `POST /events`
-- `GET /stream?room_id=...&after_seq=...`
+- `GET /stream?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...`
 - `GET /export/thread/{thread_id}/md`
 - `GET /export/thread/{thread_id}/json`
 - `GET /export/room/{room_id}/json`
@@ -104,11 +104,11 @@ later if bidirectional transport becomes worth the dependency and complexity.
 ```bash
 switchboard rooms
 switchboard send room_ops "hello"
-switchboard send room_ops --type finding --json finding.json
-switchboard listen room_ops --after latest
-switchboard watch attention
-switchboard reply evt_01J... "approved"
-switchboard export thread thr_01J... --format md
+switchboard send a2a "Helix, please review this." --type task --to agent.helix --thread ui-pass
+switchboard listen room_ops --after-seq 42
+switchboard watch a2a --for agent.bjarn
+switchboard events a2a --thread ui-pass --for agent.helix --pretty
+switchboard export --thread thr_01J --format md
 ```
 
 Transport is explicit when needed:
@@ -116,11 +116,16 @@ Transport is explicit when needed:
 ```bash
 switchboard --transport server watch a2a --after-seq 0
 switchboard --transport store watch a2a --after-seq 0
+switchboard --transport store watch a2a --thread ui-pass --for agent.bjarn
 switchboard --transport store --db .switchboard/switchboard.sqlite demo --room a2a-lab
 ```
 
 `server` transport uses HTTP/SSE. `store` transport uses direct SQLite and polls
 by `seq` for `listen` and `watch`.
+
+The server tails the SQLite store by `seq` and broadcasts newly appended events.
+That keeps HTTP POST events and direct store-transport writes visible to the same
+SSE clients when `switchboard serve` is running.
 
 The two transports can have different wake behavior while preserving the same
 event contract. Server/SSE clients receive push delivery from `switchboard

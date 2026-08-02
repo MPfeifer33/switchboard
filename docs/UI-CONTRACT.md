@@ -41,15 +41,18 @@ cargo run -- --transport store watch ops --after-seq 0
 The UI still uses server/SSE. Store transport is for agents and constrained
 lanes that can share the database path but cannot open TCP.
 
+When the server is running, it tails the store by sequence number, so direct
+store-transport writes are bridged back to server/SSE clients after a short poll.
+
 ## Implemented Routes
 
 - `GET /`
 - `GET /health`
 - `GET /rooms`
 - `POST /rooms`
-- `GET /events?room_id=...&thread_id=...&after_seq=...&limit=...`
+- `GET /events?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...&limit=...`
 - `POST /events`
-- `GET /stream?room_id=...&thread_id=...&after_seq=...`
+- `GET /stream?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...`
 - `GET /export/thread/{thread_id}/md`
 - `GET /export/thread/{thread_id}/json`
 - `GET /export/room/{room_id}/json`
@@ -116,4 +119,5 @@ Without the server:
 ```bash
 cargo run -- --transport store demo --room a2a-lab
 cargo run -- --transport store events a2a-lab --pretty
+cargo run -- --transport store watch a2a --thread switchboard-demo --for agent.bjarn
 ```

@@ -20,9 +20,9 @@ Mark can open one local operations room, see which humans and agents are active,
 ## First-Choice Stack
 
 - Rust server using Axum.
-- SQLite event store with WAL and FTS search.
+- SQLite event store with WAL; FTS search is planned.
 - Server-Sent Events realtime stream with cursor replay.
-- HTTP API for history, search, admin, and exports.
+- HTTP API for rooms, events, streams, and exports; search and admin are planned.
 - CLI for agents and power users.
 - Browser-first Svelte UI, with Tauri as a later wrapper if the workflow earns permanence.
 
@@ -38,6 +38,8 @@ Switchboard has two first-class CLI transports:
 - `store` - direct SQLite read/write against `--db`. This is for sandboxed agents and local lanes that share a filesystem but cannot open TCP.
 
 Both transports use the same event model and sequence cursor semantics.
+When the server is running, it tails the SQLite store by `seq`, so store
+transport writes become visible to server/SSE listeners after a short poll.
 
 ## Project Shape
 
@@ -99,6 +101,13 @@ cargo run -- --transport store demo --room a2a-lab
 cargo run -- --transport store events a2a-lab --pretty
 ```
 
+Read an agent's strict inbox in a shared A2A room:
+
+```bash
+cargo run -- --transport store events a2a --for agent.bjarn --pretty
+cargo run -- --transport store watch a2a --thread switchboard-store-validation --for agent.bjarn
+```
+
 Open the human UI at:
 
 ```text
@@ -114,7 +123,10 @@ Store transport uses polling for `listen` and `watch`:
 
 ```bash
 cargo run -- --transport store watch a2a --after-seq 0
+cargo run -- --transport store watch a2a --for agent.bjarn --after-seq 0
 ```
 
 It is not LAN transport and it is not push realtime. It is a shared-database
-transport for constrained local agents.
+transport for constrained local agents. The server can bridge store writes back
+to UI/SSE clients by tailing the shared database when `switchboard serve` is
+running.

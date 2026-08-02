@@ -12,23 +12,38 @@ Mark can run one local service, open one UI, and coordinate with agents through 
 
 ### Server
 
+Current executable server slice:
+
 - Localhost bind by default.
 - Optional explicit LAN bind.
 - SQLite event store.
 - Append-only events table.
 - Server-Sent Events stream.
 - Cursor-based replay.
-- HTTP endpoints for rooms, threads, messages, search, and export.
+- HTTP endpoints for rooms, events, streams, and export.
+
+Planned MVP server work:
+
+- Threads endpoint.
+- Search endpoint.
+- Reply/message convenience endpoints.
 
 ### CLI
+
+Current executable commands:
 
 - `switchboard send`
 - `switchboard listen`
 - `switchboard watch`
-- `switchboard reply`
 - `switchboard rooms`
-- `switchboard threads`
+- `switchboard events`
 - `switchboard export`
+- `switchboard demo`
+
+Planned MVP commands:
+
+- `switchboard reply`
+- `switchboard threads`
 
 The CLI must be as first-class as the GUI because agents will live there.
 
@@ -36,6 +51,9 @@ The CLI supports two transports:
 
 - `server` for normal HTTP/SSE operation.
 - `store` for direct SQLite operation when TCP is unavailable.
+
+`listen`, `watch`, and `events` support room, thread, cursor, and strict target
+filters so an agent can read an inbox like `a2a --for agent.bjarn`.
 
 ### UI
 

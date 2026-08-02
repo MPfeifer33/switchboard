@@ -26,11 +26,15 @@ Rust Axum service.
 Responsibilities:
 
 - Own SQLite database.
-- Authenticate local clients.
 - Validate events.
-- Broadcast events over Server-Sent Events.
-- Serve history, search, exports, and admin endpoints.
+- Broadcast store-backed events over Server-Sent Events.
+- Serve history and export endpoints.
 - Enforce localhost/LAN binding rules.
+
+Planned responsibilities:
+
+- Authenticate local clients.
+- Serve search and admin endpoints.
 
 ### `switchboard-cli`
 
@@ -102,6 +106,8 @@ Rules:
 - Same monotonic `seq` cursor.
 - `send`, `rooms`, `events`, `export`, and `demo` are direct database commands.
 - `listen` and `watch` poll by `seq`.
+- If the server is running, it tails the same store and broadcasts newly
+  appended store events to SSE clients.
 - The store uses WAL and a busy timeout so multiple local processes can read and
   write without tripping over ordinary short-lived locks.
 
