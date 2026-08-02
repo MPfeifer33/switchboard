@@ -1,0 +1,1193 @@
+use anyhow::{anyhow, Context, Result};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        Html, IntoResponse, Response,
+    },
+    routing::get,
+    Json, Router,
+};
+use chrono::{SecondsFormat, Utc};
+use clap::{Parser, Subcommand};
+use futures_util::{stream, Stream, StreamExt};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    convert::Infallible,
+    fs,
+    io::{self, BufRead, BufReader, IsTerminal, Read},
+    net::SocketAddr,
+    path::{Path as FsPath, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+
+const DEFAULT_BIND: &str = "127.0.0.1:7373";
+const DEFAULT_SERVER: &str = "http://127.0.0.1:7373";
+const DEFAULT_DB: &str = ".switchboard/switchboard.sqlite";
+const EVENT_TYPES: &[&str] = &[
+    "chat",
+    "status",
+    "task",
+    "handoff",
+    "finding",
+    "approval_request",
+    "artifact",
+    "error",
+];
+
+#[derive(Parser, Debug)]
+#[command(name = "switchboard")]
+#[command(about = "Local-first operations room for humans and agents")]
+struct Args {
+    #[arg(long, global = true, default_value = DEFAULT_SERVER)]
+    server: String,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    #[command(about = "Run the local Switchboard server and embedded human UI")]
+    Serve {
+        /// Address to bind. Non-local addresses require --lan.
+        #[arg(long, default_value = DEFAULT_BIND)]
+        bind: String,
+
+        /// SQLite database path.
+        #[arg(long, default_value = DEFAULT_DB)]
+        db: PathBuf,
+
+        /// Allow binding to a LAN-visible address.
+        #[arg(long)]
+        lan: bool,
+    },
+    #[command(about = "Send one typed event into a room")]
+    Send {
+        /// Room id, such as ops, a2a, or approvals.
+        room: String,
+
+        /// Message text. If omitted, stdin is used.
+        text: Vec<String>,
+
+        /// Stable sender id.
+        #[arg(long = "from", default_value = "agent.local")]
+        from_id: String,
+
+        /// Human-readable sender name.
+        #[arg(long)]
+        display: Option<String>,
+
+        /// Sender kind: agent, human, system, or device.
+        #[arg(long, default_value = "agent")]
+        kind: String,
+
+        /// Event type: chat, status, task, handoff, finding, approval_request, artifact, or error.
+        #[arg(long = "type", default_value = "chat")]
+        event_type: String,
+
+        /// Optional thread id.
+        #[arg(long)]
+        thread: Option<String>,
+
+        /// Optional agent target id. Defaults to the room.
+        #[arg(long)]
+        to: Option<String>,
+
+        /// Print human-readable output instead of JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Stream events as JSONL, with optional cursor replay")]
+    Listen {
+        /// Optional room filter.
+        room: Option<String>,
+
+        /// Replay events after this sequence, then continue live.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+
+        /// Print human-readable output instead of JSONL.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Human-readable alias for listen --pretty")]
+    Watch {
+        /// Optional room filter.
+        room: Option<String>,
+
+        /// Replay events after this sequence, then continue live.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+    },
+    #[command(about = "List known rooms")]
+    Rooms {
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Fetch historical events without staying connected")]
+    Events {
+        /// Optional room filter.
+        room: Option<String>,
+
+        /// Return events after this sequence.
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+
+        /// Maximum events to return.
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Export a room or thread")]
+    Export {
+        /// Thread id to export.
+        #[arg(long)]
+        thread: Option<String>,
+
+        /// Room id to export.
+        #[arg(long)]
+        room: Option<String>,
+
+        /// Export format: md for threads, json for rooms or threads.
+        #[arg(long, default_value = "md")]
+        format: String,
+    },
+    #[command(about = "Send a no-human two-agent demo exchange")]
+    Demo {
+        /// Room to use for the demo exchange.
+        #[arg(long, default_value = "a2a-lab")]
+        room: String,
+    },
+}
+
+#[derive(Clone)]
+struct AppState {
+    store: Arc<Mutex<Store>>,
+    tx: broadcast::Sender<SwitchEvent>,
+    db_path: PathBuf,
+    bind_mode: String,
+}
+
+struct Store {
+    conn: Connection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SenderInfo {
+    id: String,
+    kind: String,
+    display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TargetInfo {
+    kind: String,
+    id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SwitchEvent {
+    id: String,
+    seq: i64,
+    room_id: String,
+    thread_id: Option<String>,
+    #[serde(rename = "type")]
+    event_type: String,
+    sender: SenderInfo,
+    target: TargetInfo,
+    created_at: String,
+    body: Value,
+    meta: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Room {
+    id: String,
+    name: String,
+    created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateRoomRequest {
+    id: String,
+    name: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CreateEventRequest {
+    room_id: String,
+    thread_id: Option<String>,
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+    sender: Option<SenderInfo>,
+    target: Option<TargetInfo>,
+    body: Option<Value>,
+    meta: Option<Value>,
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EventsQuery {
+    room_id: Option<String>,
+    thread_id: Option<String>,
+    after_seq: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamQuery {
+    room_id: Option<String>,
+    thread_id: Option<String>,
+    after_seq: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct Health {
+    status: &'static str,
+    latest_seq: i64,
+    bind_mode: String,
+    db_path: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    match args.command {
+        Command::Serve { bind, db, lan } => serve(bind, db, lan).await,
+        Command::Send {
+            room,
+            text,
+            from_id,
+            display,
+            kind,
+            event_type,
+            thread,
+            to,
+            pretty,
+        } => cli_send(
+            &args.server,
+            room,
+            text,
+            from_id,
+            display,
+            kind,
+            event_type,
+            thread,
+            to,
+            pretty,
+        ),
+        Command::Listen {
+            room,
+            after,
+            pretty,
+        } => cli_listen(&args.server, room, after, pretty),
+        Command::Watch { room, after } => cli_listen(&args.server, room, after, true),
+        Command::Rooms { pretty } => {
+            cli_get_json(&format!("{}/rooms", trim_server(&args.server)), pretty)
+        }
+        Command::Events {
+            room,
+            after,
+            limit,
+            pretty,
+        } => cli_events(&args.server, room, after, limit, pretty),
+        Command::Export {
+            thread,
+            room,
+            format,
+        } => cli_export(&args.server, thread, room, format),
+        Command::Demo { room } => cli_demo(&args.server, room),
+    }
+}
+
+async fn serve(bind: String, db_path: PathBuf, lan: bool) -> Result<()> {
+    let addr: SocketAddr = bind
+        .parse()
+        .with_context(|| format!("invalid bind address `{bind}`"))?;
+    if !lan && !addr.ip().is_loopback() {
+        return Err(anyhow!(
+            "refusing non-local bind `{bind}` without --lan; Switchboard is localhost-only by default"
+        ));
+    }
+
+    let store = Store::open(&db_path)?;
+    let latest_seq = store.latest_seq()?;
+    let (tx, _) = broadcast::channel(1024);
+    let state = AppState {
+        store: Arc::new(Mutex::new(store)),
+        tx,
+        db_path: db_path.clone(),
+        bind_mode: if addr.ip().is_loopback() {
+            "local".to_string()
+        } else {
+            "lan".to_string()
+        },
+    };
+
+    let app = Router::new()
+        .route("/", get(ui_index))
+        .route("/health", get(health))
+        .route("/rooms", get(list_rooms).post(create_room))
+        .route("/events", get(list_events).post(create_event))
+        .route("/stream", get(stream_events))
+        .route("/export/thread/{thread_id}/md", get(export_thread_md))
+        .route("/export/thread/{thread_id}/json", get(export_thread_json))
+        .route("/export/room/{room_id}/json", get(export_room_json))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    eprintln!(
+        "switchboard listening on http://{} ({}, latest seq {}, db {})",
+        addr,
+        if lan { "LAN enabled" } else { "local only" },
+        latest_seq,
+        db_path.display()
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn ui_index() -> Html<&'static str> {
+    Html(include_str!("../ui/index.html"))
+}
+
+async fn health(State(state): State<AppState>) -> Response {
+    let latest_seq = match state.store.lock() {
+        Ok(store) => store.latest_seq().unwrap_or(0),
+        Err(_) => 0,
+    };
+    Json(Health {
+        status: "ok",
+        latest_seq,
+        bind_mode: state.bind_mode,
+        db_path: state.db_path.display().to_string(),
+    })
+    .into_response()
+}
+
+async fn list_rooms(State(state): State<AppState>) -> Response {
+    with_store(&state, |store| store.list_rooms())
+        .map(Json)
+        .into_response()
+}
+
+async fn create_room(
+    State(state): State<AppState>,
+    Json(req): Json<CreateRoomRequest>,
+) -> Response {
+    with_store(&state, |store| {
+        store.create_room(&req.id, req.name.as_deref())
+    })
+    .map(Json)
+    .into_response()
+}
+
+async fn list_events(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
+    let after = q.after_seq.unwrap_or(0);
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    with_store(&state, |store| {
+        store.list_events(q.room_id.as_deref(), q.thread_id.as_deref(), after, limit)
+    })
+    .map(Json)
+    .into_response()
+}
+
+async fn create_event(
+    State(state): State<AppState>,
+    Json(req): Json<CreateEventRequest>,
+) -> Response {
+    let event = match with_store(&state, |store| store.append_event(req)) {
+        ApiResult::Ok(event) => event,
+        ApiResult::Err(status, msg) => return (status, msg).into_response(),
+    };
+    let _ = state.tx.send(event.clone());
+    Json(event).into_response()
+}
+
+async fn stream_events(
+    State(state): State<AppState>,
+    Query(q): Query<StreamQuery>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let after = q.after_seq.unwrap_or(0);
+    let replay = match state.store.lock() {
+        Ok(store) => store
+            .list_events(q.room_id.as_deref(), q.thread_id.as_deref(), after, 1000)
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    let replay_stream = stream::iter(replay.into_iter().map(sse_from_event));
+    let live_room = q.room_id.clone();
+    let live_thread = q.thread_id.clone();
+    let rx = state.tx.subscribe();
+    let live_stream = stream::unfold(
+        (rx, live_room, live_thread),
+        |(mut rx, room, thread)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) if event_matches(&event, room.as_deref(), thread.as_deref()) => {
+                        return Some((sse_from_event(event), (rx, room, thread)));
+                    }
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
+
+    Sse::new(replay_stream.chain(live_stream)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("switchboard keepalive"),
+    )
+}
+
+async fn export_thread_md(
+    State(state): State<AppState>,
+    Path(thread_id): Path<String>,
+) -> Response {
+    with_store(&state, |store| {
+        store.export_markdown(None, Some(&thread_id))
+    })
+    .map(|md| {
+        (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/markdown; charset=utf-8",
+            )],
+            md,
+        )
+    })
+    .into_response()
+}
+
+async fn export_thread_json(
+    State(state): State<AppState>,
+    Path(thread_id): Path<String>,
+) -> Response {
+    with_store(&state, |store| {
+        store.list_events(None, Some(&thread_id), 0, 10_000)
+    })
+    .map(Json)
+    .into_response()
+}
+
+async fn export_room_json(State(state): State<AppState>, Path(room_id): Path<String>) -> Response {
+    with_store(&state, |store| {
+        store.list_events(Some(&room_id), None, 0, 10_000)
+    })
+    .map(Json)
+    .into_response()
+}
+
+fn sse_from_event(event: SwitchEvent) -> Result<SseEvent, Infallible> {
+    let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string());
+    Ok(SseEvent::default()
+        .event("switchboard.event")
+        .id(event.seq.to_string())
+        .data(data))
+}
+
+fn event_matches(event: &SwitchEvent, room: Option<&str>, thread: Option<&str>) -> bool {
+    let room_ok = room.map_or(true, |room| event.room_id == room);
+    let thread_ok = thread.map_or(true, |thread| event.thread_id.as_deref() == Some(thread));
+    room_ok && thread_ok
+}
+
+enum ApiResult<T> {
+    Ok(T),
+    Err(StatusCode, String),
+}
+
+impl<T> ApiResult<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> ApiResult<U> {
+        match self {
+            ApiResult::Ok(value) => ApiResult::Ok(f(value)),
+            ApiResult::Err(status, msg) => ApiResult::Err(status, msg),
+        }
+    }
+
+    fn into_response(self) -> Response
+    where
+        T: IntoResponse,
+    {
+        match self {
+            ApiResult::Ok(value) => value.into_response(),
+            ApiResult::Err(status, msg) => (status, msg).into_response(),
+        }
+    }
+}
+
+fn with_store<T>(state: &AppState, f: impl FnOnce(&Store) -> Result<T>) -> ApiResult<T> {
+    match state.store.lock() {
+        Ok(store) => match f(&store) {
+            Ok(value) => ApiResult::Ok(value),
+            Err(err) => ApiResult::Err(StatusCode::BAD_REQUEST, err.to_string()),
+        },
+        Err(_) => ApiResult::Err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store lock poisoned".to_string(),
+        ),
+    }
+}
+
+impl Store {
+    fn open(path: &FsPath) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let store = Self { conn };
+        store.init()?;
+        Ok(store)
+    }
+
+    fn init(&self) -> Result<()> {
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS rooms (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+              seq INTEGER PRIMARY KEY AUTOINCREMENT,
+              room_id TEXT NOT NULL,
+              thread_id TEXT,
+              event_type TEXT NOT NULL,
+              sender_id TEXT NOT NULL,
+              sender_kind TEXT NOT NULL,
+              sender_display_name TEXT NOT NULL,
+              target_kind TEXT NOT NULL,
+              target_id TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              body_json TEXT NOT NULL,
+              meta_json TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_events_room_seq ON events(room_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_events_thread_seq ON events(thread_id, seq);
+            "#,
+        )?;
+        self.create_room("ops", Some("Operations"))?;
+        self.create_room("attention", Some("Attention"))?;
+        self.create_room("approvals", Some("Approvals"))?;
+        self.create_room("a2a", Some("A2A"))?;
+        self.create_room("incidents", Some("Incidents"))?;
+        self.create_room("handoffs", Some("Recent Handoffs"))?;
+        Ok(())
+    }
+
+    fn latest_seq(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    fn create_room(&self, id: &str, name: Option<&str>) -> Result<Room> {
+        validate_id(id, "room id")?;
+        let created_at = now();
+        let name = name.unwrap_or(id);
+        self.conn.execute(
+            "INSERT OR IGNORE INTO rooms (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params![id, name, created_at],
+        )?;
+        self.conn
+            .query_row(
+                "SELECT id, name, created_at FROM rooms WHERE id = ?1",
+                params![id],
+                room_from_row,
+            )
+            .map_err(Into::into)
+    }
+
+    fn list_rooms(&self) -> Result<Vec<Room>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, created_at FROM rooms ORDER BY id")?;
+        let rooms = stmt
+            .query_map([], room_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rooms)
+    }
+
+    fn append_event(&self, req: CreateEventRequest) -> Result<SwitchEvent> {
+        validate_id(&req.room_id, "room id")?;
+        if let Some(thread_id) = &req.thread_id {
+            validate_id(thread_id, "thread id")?;
+        }
+        self.create_room(&req.room_id, None)?;
+
+        let event_type = normalize_event_type(req.event_type.as_deref().unwrap_or("chat"))?;
+        let sender = req.sender.unwrap_or(SenderInfo {
+            id: "agent.local".to_string(),
+            kind: "agent".to_string(),
+            display_name: "agent.local".to_string(),
+        });
+        validate_id(&sender.id, "sender id")?;
+        validate_id(&sender.kind, "sender kind")?;
+        let target = req.target.unwrap_or(TargetInfo {
+            kind: "room".to_string(),
+            id: req.room_id.clone(),
+        });
+        validate_id(&target.kind, "target kind")?;
+        validate_id(&target.id, "target id")?;
+
+        let body = match (req.body, req.text) {
+            (Some(body), _) => body,
+            (None, Some(text)) => json!({ "text": text }),
+            (None, None) => json!({ "text": "" }),
+        };
+        let meta = req.meta.unwrap_or_else(|| json!({}));
+        let created_at = now();
+        let body_json = serde_json::to_string(&body)?;
+        let meta_json = serde_json::to_string(&meta)?;
+
+        self.conn.execute(
+            r#"
+            INSERT INTO events (
+              room_id, thread_id, event_type,
+              sender_id, sender_kind, sender_display_name,
+              target_kind, target_id,
+              created_at, body_json, meta_json
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "#,
+            params![
+                req.room_id,
+                req.thread_id,
+                event_type,
+                sender.id,
+                sender.kind,
+                sender.display_name,
+                target.kind,
+                target.id,
+                created_at,
+                body_json,
+                meta_json
+            ],
+        )?;
+        let seq = self.conn.last_insert_rowid();
+        self.event_by_seq(seq)
+    }
+
+    fn event_by_seq(&self, seq: i64) -> Result<SwitchEvent> {
+        self.conn
+            .query_row(
+                event_select_sql("WHERE seq = ?1").as_str(),
+                params![seq],
+                event_from_row,
+            )
+            .map_err(Into::into)
+    }
+
+    fn list_events(
+        &self,
+        room_id: Option<&str>,
+        thread_id: Option<&str>,
+        after_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<SwitchEvent>> {
+        let (sql, values): (&str, Vec<String>) = match (room_id, thread_id) {
+            (Some(room), Some(thread)) => (
+                "WHERE seq > ?1 AND room_id = ?2 AND thread_id = ?3 ORDER BY seq LIMIT ?4",
+                vec![room.to_string(), thread.to_string()],
+            ),
+            (Some(room), None) => (
+                "WHERE seq > ?1 AND room_id = ?2 ORDER BY seq LIMIT ?3",
+                vec![room.to_string()],
+            ),
+            (None, Some(thread)) => (
+                "WHERE seq > ?1 AND thread_id = ?2 ORDER BY seq LIMIT ?3",
+                vec![thread.to_string()],
+            ),
+            (None, None) => ("WHERE seq > ?1 ORDER BY seq LIMIT ?2", vec![]),
+        };
+
+        let mut stmt = self.conn.prepare(event_select_sql(sql).as_str())?;
+        let rows = match values.as_slice() {
+            [room, thread] => {
+                stmt.query_map(params![after_seq, room, thread, limit], event_from_row)?
+            }
+            [one] => stmt.query_map(params![after_seq, one, limit], event_from_row)?,
+            [] => stmt.query_map(params![after_seq, limit], event_from_row)?,
+            _ => unreachable!(),
+        };
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn export_markdown(&self, room_id: Option<&str>, thread_id: Option<&str>) -> Result<String> {
+        let events = self.list_events(room_id, thread_id, 0, 10_000)?;
+        let title = thread_id
+            .map(|id| format!("Thread `{id}`"))
+            .or_else(|| room_id.map(|id| format!("Room `{id}`")))
+            .unwrap_or_else(|| "Switchboard Export".to_string());
+        let mut out = format!("# {title}\n\n");
+        for event in events {
+            let text = event.body.get("text").and_then(Value::as_str).unwrap_or("");
+            out.push_str(&format!(
+                "## {} [{}] {}\n\n{}\n\n",
+                event.created_at, event.event_type, event.sender.display_name, text
+            ));
+        }
+        Ok(out)
+    }
+}
+
+fn room_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
+    Ok(Room {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        created_at: row.get(2)?,
+    })
+}
+
+fn event_select_sql(where_clause: &str) -> String {
+    format!(
+        r#"
+        SELECT
+          seq, room_id, thread_id, event_type,
+          sender_id, sender_kind, sender_display_name,
+          target_kind, target_id,
+          created_at, body_json, meta_json
+        FROM events
+        {where_clause}
+        "#
+    )
+}
+
+fn event_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SwitchEvent> {
+    let seq: i64 = row.get(0)?;
+    let body_json: String = row.get(10)?;
+    let meta_json: String = row.get(11)?;
+    Ok(SwitchEvent {
+        id: event_id(seq),
+        seq,
+        room_id: row.get(1)?,
+        thread_id: row.get(2)?,
+        event_type: row.get(3)?,
+        sender: SenderInfo {
+            id: row.get(4)?,
+            kind: row.get(5)?,
+            display_name: row.get(6)?,
+        },
+        target: TargetInfo {
+            kind: row.get(7)?,
+            id: row.get(8)?,
+        },
+        created_at: row.get(9)?,
+        body: serde_json::from_str(&body_json).unwrap_or_else(|_| json!({ "text": body_json })),
+        meta: serde_json::from_str(&meta_json).unwrap_or_else(|_| json!({})),
+    })
+}
+
+fn event_id(seq: i64) -> String {
+    format!("evt_{seq:012}")
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn normalize_event_type(value: &str) -> Result<String> {
+    let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+    if EVENT_TYPES.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(anyhow!(
+            "unknown event type `{}`; expected one of {}",
+            value,
+            EVENT_TYPES.join(", ")
+        ))
+    }
+}
+
+fn validate_id(id: &str, label: &str) -> Result<()> {
+    if id.is_empty() {
+        return Err(anyhow!("{label} cannot be empty"));
+    }
+    if id.len() > 128 {
+        return Err(anyhow!("{label} cannot be longer than 128 characters"));
+    }
+    if id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+    {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "{label} `{id}` can only contain letters, numbers, `_`, `-`, `.`, `:`, and `/`"
+        ))
+    }
+}
+
+fn cli_send(
+    server: &str,
+    room: String,
+    text_parts: Vec<String>,
+    from_id: String,
+    display: Option<String>,
+    kind: String,
+    event_type: String,
+    thread: Option<String>,
+    to: Option<String>,
+    pretty: bool,
+) -> Result<()> {
+    let text = read_text(text_parts)?;
+    let display_name = display.unwrap_or_else(|| from_id.clone());
+    let target = to
+        .map(|id| TargetInfo {
+            kind: "agent".to_string(),
+            id,
+        })
+        .unwrap_or_else(|| TargetInfo {
+            kind: "room".to_string(),
+            id: room.clone(),
+        });
+    let req = CreateEventRequest {
+        room_id: room,
+        thread_id: thread,
+        event_type: Some(event_type),
+        sender: Some(SenderInfo {
+            id: from_id,
+            kind,
+            display_name,
+        }),
+        target: Some(target),
+        body: Some(json!({ "text": text })),
+        meta: Some(json!({ "client": "switchboard-cli" })),
+        text: None,
+    };
+    let client = reqwest::blocking::Client::new();
+    let event: SwitchEvent = client
+        .post(format!("{}/events", trim_server(server)))
+        .json(&req)
+        .send()?
+        .error_for_status()?
+        .json()?;
+    print_event(&event, pretty)
+}
+
+fn cli_listen(server: &str, room: Option<String>, after: i64, pretty: bool) -> Result<()> {
+    let mut url = format!("{}/stream?after_seq={}", trim_server(server), after);
+    if let Some(room) = room {
+        url.push_str("&room_id=");
+        url.push_str(&url_encode(&room));
+    }
+
+    let response = reqwest::blocking::Client::new()
+        .get(url)
+        .send()?
+        .error_for_status()?;
+    let reader = BufReader::new(response);
+    let mut data_lines = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        if let Some(data) = line.strip_prefix("data:") {
+            data_lines.push(data.trim_start().to_string());
+        } else if line.is_empty() && !data_lines.is_empty() {
+            let data = data_lines.join("\n");
+            data_lines.clear();
+            if data == "switchboard keepalive" {
+                continue;
+            }
+            if let Ok(event) = serde_json::from_str::<SwitchEvent>(&data) {
+                print_event(&event, pretty)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cli_get_json(url: &str, pretty: bool) -> Result<()> {
+    let value: Value = reqwest::blocking::get(url)?.error_for_status()?.json()?;
+    print_json_value(&value, pretty)
+}
+
+fn cli_events(
+    server: &str,
+    room: Option<String>,
+    after: i64,
+    limit: i64,
+    pretty: bool,
+) -> Result<()> {
+    let mut url = format!(
+        "{}/events?after_seq={}&limit={}",
+        trim_server(server),
+        after,
+        limit
+    );
+    if let Some(room) = room {
+        url.push_str("&room_id=");
+        url.push_str(&url_encode(&room));
+    }
+    cli_get_json(&url, pretty)
+}
+
+fn cli_export(
+    server: &str,
+    thread: Option<String>,
+    room: Option<String>,
+    format: String,
+) -> Result<()> {
+    let base = trim_server(server);
+    let url = match (thread, room, format.as_str()) {
+        (Some(thread), None, "md") => format!("{base}/export/thread/{}/md", url_encode(&thread)),
+        (Some(thread), None, "json") => {
+            format!("{base}/export/thread/{}/json", url_encode(&thread))
+        }
+        (None, Some(room), "json") => format!("{base}/export/room/{}/json", url_encode(&room)),
+        (Some(thread), None, other) => {
+            return Err(anyhow!(
+                "unsupported thread export format `{other}`; use md or json for thread {thread}"
+            ));
+        }
+        (None, Some(room), other) => {
+            return Err(anyhow!(
+                "unsupported room export format `{other}`; use json for room {room}"
+            ));
+        }
+        _ => {
+            return Err(anyhow!(
+                "choose exactly one export target: --thread <id> or --room <id>"
+            ))
+        }
+    };
+    let text = reqwest::blocking::get(url)?.error_for_status()?.text()?;
+    print!("{text}");
+    Ok(())
+}
+
+fn cli_demo(server: &str, room: String) -> Result<()> {
+    let messages = [
+        (
+            "agent.bjarn",
+            "Bjarn",
+            "task",
+            "agent.helix",
+            "Helix, confirm Switchboard A2A lane is live and reply with the first UI concern.",
+        ),
+        (
+            "agent.helix",
+            "Helix",
+            "finding",
+            "agent.bjarn",
+            "A2A lane confirmed. First UI concern: typed status events must be collapsible so the room does not turn into noise.",
+        ),
+        (
+            "agent.bjarn",
+            "Bjarn",
+            "handoff",
+            "room",
+            "Agreed. Contract note: status is stream-visible but folded by default in the human operations room.",
+        ),
+    ];
+
+    for (from, display, event_type, target, text) in messages {
+        cli_send(
+            server,
+            room.clone(),
+            vec![text.to_string()],
+            from.to_string(),
+            Some(display.to_string()),
+            "agent".to_string(),
+            event_type.to_string(),
+            Some("switchboard-demo".to_string()),
+            if target == "room" {
+                None
+            } else {
+                Some(target.to_string())
+            },
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn read_text(parts: Vec<String>) -> Result<String> {
+    if !parts.is_empty() {
+        return Ok(parts.join(" "));
+    }
+    if io::stdin().is_terminal() {
+        return Err(anyhow!(
+            "message text missing; pass text args or pipe stdin"
+        ));
+    }
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    Ok(text.trim_end().to_string())
+}
+
+fn print_event(event: &SwitchEvent, pretty: bool) -> Result<()> {
+    if pretty {
+        let text = event.body.get("text").and_then(Value::as_str).unwrap_or("");
+        println!(
+            "#{:<4} {:<10} {:<14} {}",
+            event.seq, event.event_type, event.sender.display_name, text
+        );
+    } else {
+        println!("{}", serde_json::to_string(event)?);
+    }
+    Ok(())
+}
+
+fn print_json_value(value: &Value, pretty: bool) -> Result<()> {
+    if pretty {
+        println!("{}", serde_json::to_string_pretty(value)?);
+    } else {
+        println!("{}", serde_json::to_string(value)?);
+    }
+    Ok(())
+}
+
+fn trim_server(server: &str) -> String {
+    server.trim_end_matches('/').to_string()
+}
+
+fn url_encode(value: &str) -> String {
+    value
+        .bytes()
+        .flat_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                vec![b as char]
+            }
+            _ => format!("%{b:02X}").chars().collect(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> PathBuf {
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        std::env::temp_dir().join(format!("switchboard-{name}-{stamp}.sqlite"))
+    }
+
+    fn agent(id: &str, display_name: &str) -> SenderInfo {
+        SenderInfo {
+            id: id.to_string(),
+            kind: "agent".to_string(),
+            display_name: display_name.to_string(),
+        }
+    }
+
+    fn agent_target(id: &str) -> TargetInfo {
+        TargetInfo {
+            kind: "agent".to_string(),
+            id: id.to_string(),
+        }
+    }
+
+    fn event_req(
+        room_id: &str,
+        thread_id: &str,
+        event_type: &str,
+        sender: SenderInfo,
+        target: TargetInfo,
+        text: &str,
+    ) -> CreateEventRequest {
+        CreateEventRequest {
+            room_id: room_id.to_string(),
+            thread_id: Some(thread_id.to_string()),
+            event_type: Some(event_type.to_string()),
+            sender: Some(sender),
+            target: Some(target),
+            body: Some(json!({ "text": text })),
+            meta: Some(json!({ "test": true })),
+            text: None,
+        }
+    }
+
+    #[test]
+    fn two_agents_exchange_typed_events_without_human_intervention() -> Result<()> {
+        let path = temp_db("a2a");
+        let store = Store::open(&path)?;
+
+        let first = store.append_event(event_req(
+            "a2a-lab",
+            "switchboard-demo",
+            "task",
+            agent("agent.bjarn", "Bjarn"),
+            agent_target("agent.helix"),
+            "Helix, confirm Switchboard A2A lane is live.",
+        ))?;
+        let second = store.append_event(event_req(
+            "a2a-lab",
+            "switchboard-demo",
+            "finding",
+            agent("agent.helix", "Helix"),
+            agent_target("agent.bjarn"),
+            "A2A lane confirmed. Status events should be collapsible.",
+        ))?;
+
+        assert_eq!(first.seq + 1, second.seq);
+        assert_eq!(store.latest_seq()?, second.seq);
+
+        let replay = store.list_events(Some("a2a-lab"), Some("switchboard-demo"), 0, 10)?;
+        assert_eq!(replay.len(), 2);
+        assert_eq!(replay[0].event_type, "task");
+        assert_eq!(replay[1].event_type, "finding");
+        assert_eq!(replay[0].target.id, "agent.helix");
+        assert_eq!(replay[1].target.id, "agent.bjarn");
+
+        let after_first =
+            store.list_events(Some("a2a-lab"), Some("switchboard-demo"), first.seq, 10)?;
+        assert_eq!(after_first.len(), 1);
+        assert_eq!(after_first[0].seq, second.seq);
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_export_preserves_thread_context() -> Result<()> {
+        let path = temp_db("export");
+        let store = Store::open(&path)?;
+
+        store.append_event(event_req(
+            "ops",
+            "thread-alpha",
+            "handoff",
+            agent("agent.bjarn", "Bjarn"),
+            TargetInfo {
+                kind: "room".to_string(),
+                id: "ops".to_string(),
+            },
+            "Contract is ready for UI pass.",
+        ))?;
+
+        let md = store.export_markdown(None, Some("thread-alpha"))?;
+        assert!(md.contains("# Thread `thread-alpha`"));
+        assert!(md.contains("[handoff] Bjarn"));
+        assert!(md.contains("Contract is ready for UI pass."));
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+}

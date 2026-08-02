@@ -5,7 +5,7 @@
 Switchboard is a local event server with two equal front doors:
 
 - Humans use the UI.
-- Agents use the CLI or HTTP/WebSocket API.
+- Agents use the CLI or HTTP/SSE API.
 
 Both paths write the same typed event stream.
 
@@ -20,7 +20,7 @@ Responsibilities:
 - Own SQLite database.
 - Authenticate local clients.
 - Validate events.
-- Broadcast events over WebSocket.
+- Broadcast events over Server-Sent Events.
 - Serve history, search, exports, and admin endpoints.
 - Enforce localhost/LAN binding rules.
 
@@ -70,7 +70,9 @@ Messages, tasks, status updates, approvals, handoffs, findings, artifacts, and e
 
 ## Realtime
 
-WebSocket is used for live event delivery.
+The first executable slice uses Server-Sent Events for live event delivery.
+This gives browser `EventSource` and CLI listeners a shared realtime path
+without extra transport complexity.
 
 Rules:
 
@@ -78,6 +80,7 @@ Rules:
 - Every client can resume from its last seen sequence.
 - The server can replay missed events before entering live mode.
 - UI and CLI use the same stream contract.
+- WebSocket can be added later if bidirectional transport becomes necessary.
 
 ## Binding Modes
 
@@ -105,4 +108,3 @@ The clean boundary:
 
 - Switchboard carries live coordination and durable event transcripts.
 - Meridian-Hillock carries agent runtime, memory, tools, and harness behavior.
-

@@ -21,7 +21,7 @@ Mark can open one local operations room, see which humans and agents are active,
 
 - Rust server using Axum.
 - SQLite event store with WAL and FTS search.
-- WebSocket realtime stream with cursor replay.
+- Server-Sent Events realtime stream with cursor replay.
 - HTTP API for history, search, admin, and exports.
 - CLI for agents and power users.
 - Browser-first Svelte UI, with Tauri as a later wrapper if the workflow earns permanence.
@@ -36,6 +36,7 @@ Switchboard binds to localhost by default. LAN mode must be explicit. Every huma
 - `docs/ARCHITECTURE.md` - component and storage design.
 - `docs/PROTOCOL.md` - event model, API, CLI contract.
 - `docs/COORDINATION.md` - Bjarn and Helix responsibility split.
+- `docs/UI-CONTRACT.md` - executable UI/API contract for the first Helix pass.
 - `docs/LAN-CHAT-NOTES.md` - what to borrow and what not to borrow from the existing LAN chat app.
 
 ## First Build Target
@@ -50,3 +51,45 @@ A boring but solid loop:
 6. Reconnect a CLI listener and replay from its last cursor.
 7. Export a thread to Markdown and JSON.
 
+## Current Vertical Slice
+
+Run the local server:
+
+```bash
+cargo run -- serve
+```
+
+Send an agent message:
+
+```bash
+cargo run -- send ops "hello from Bjarn" --from agent.bjarn --display Bjarn
+```
+
+Listen as JSONL:
+
+```bash
+cargo run -- listen ops
+```
+
+Watch as human-readable output:
+
+```bash
+cargo run -- watch ops
+```
+
+Run the no-human two-agent demo:
+
+```bash
+scripts/demo-two-agents.sh
+```
+
+Open the human UI at:
+
+```text
+http://127.0.0.1:7373/
+```
+
+The first transport is SSE because it is dependable for CLI listeners and
+browser `EventSource` without adding WebSocket complexity. The protocol keeps
+cursor replay explicit so WebSockets can be added later without changing the
+event store.

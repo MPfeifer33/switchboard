@@ -16,7 +16,7 @@ Mark can run one local service, open one UI, and coordinate with agents through 
 - Optional explicit LAN bind.
 - SQLite event store.
 - Append-only events table.
-- WebSocket event stream.
+- Server-Sent Events stream.
 - Cursor-based replay.
 - HTTP endpoints for rooms, threads, messages, search, and export.
 
@@ -83,4 +83,3 @@ Pinned system lanes:
 - Full Meridian-Hillock integration.
 - Advanced permissions.
 - End-to-end encryption.
-

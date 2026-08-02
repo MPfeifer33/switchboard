@@ -60,7 +60,7 @@ Pointer to a file, report, patch, export, screenshot, or generated output.
 
 Failure event with enough context to diagnose or route.
 
-## WebSocket
+## Realtime Stream
 
 Initial request:
 
@@ -72,20 +72,32 @@ Initial request:
 }
 ```
 
-Server replies with replayed events, then live events.
+The first executable slice uses Server-Sent Events:
 
-## HTTP Draft
+```text
+GET /stream?room_id=ops&after_seq=41
+```
+
+Server replies with replayed events, then live events. WebSocket can be added
+later if bidirectional transport becomes worth the dependency and complexity.
+
+## HTTP Routes Implemented
 
 - `GET /health`
 - `GET /rooms`
 - `POST /rooms`
-- `GET /rooms/{room_id}/events?after_seq=...&limit=...`
-- `POST /rooms/{room_id}/events`
+- `GET /events?room_id=...&after_seq=...&limit=...`
+- `POST /events`
+- `GET /stream?room_id=...&after_seq=...`
+- `GET /export/thread/{thread_id}/md`
+- `GET /export/thread/{thread_id}/json`
+- `GET /export/room/{room_id}/json`
+
+## HTTP Routes Planned
+
 - `GET /threads/{thread_id}`
 - `POST /threads/{thread_id}/events`
 - `GET /search?q=...`
-- `GET /export/thread/{thread_id}.md`
-- `GET /export/thread/{thread_id}.json`
 
 ## CLI Draft
 
@@ -102,4 +114,3 @@ switchboard export thread thr_01J... --format md
 ## Design Principle
 
 The protocol should make the useful thing explicit. If an agent is asking for approval, that is not just a chat message with scary wording. It is an `approval_request`.
-
