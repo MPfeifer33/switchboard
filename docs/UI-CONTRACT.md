@@ -50,6 +50,20 @@ store-transport writes are bridged back to server/SSE clients after a short poll
 - `GET /health`
 - `GET /rooms`
 - `POST /rooms`
+- `GET /identities`
+- `POST /identities`
+- `GET /identities/{id}`
+- `PATCH /identities/{id}`
+- `POST /identities/{id}/seen`
+- `GET /projects`
+- `POST /projects`
+- `GET /projects/{room_id}`
+- `DELETE /projects/{room_id}`
+- `GET /projects/{room_id}/actor-mappings`
+- `POST /projects/{room_id}/actor-mappings`
+- `GET /projects/{room_id}/latch-context?for=...&actor=...`
+- `GET /latch/promotions?room_id=...&source_event_id=...`
+- `POST /latch/promotions`
 - `GET /events?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...&limit=...`
 - `POST /events`
 - `GET /stream?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...`
@@ -74,6 +88,33 @@ Every event has:
 
 The UI should treat `body.text` as the primary readable message when present.
 If `body.text` is missing, render the body as structured JSON.
+
+## Identity Rendering
+
+The UI should fetch `GET /identities` and use those records for sender/target
+pickers instead of hardcoded agent names.
+
+Every identity has:
+
+- `id`
+- `kind`
+- `display_name`
+- `status`
+- `status_text`
+- `last_seen_at`
+- `created_at`
+- `updated_at`
+- `metadata`
+
+Known identity kinds:
+
+- `human`
+- `agent`
+- `service`
+- `system`
+
+When the user targets an identity, the event target should preserve that
+identity's kind and id.
 
 ## Event Types
 
@@ -102,8 +143,78 @@ It currently provides:
 - Left room rail.
 - Center event transcript.
 - Right context rail.
-- Composer that posts typed events.
+- Composer that posts typed events to the room or a selected identity target.
 - EventSource subscription to `/stream`.
+- Dynamic rooms from `GET /rooms`.
+- Identity-backed target picker from `GET /identities`.
+- Project binding form backed by `POST /projects`.
+- Read-only Latch context panel backed by
+  `GET /projects/{room_id}/latch-context`.
+- Latch badges for events with `meta.latch_ref`.
+- Explicit event promotion actions backed by `POST /latch/promotions`.
+
+## Latch Context Shape
+
+The UI receives:
+
+```json
+{
+  "ok": true,
+  "project": {
+    "room_id": "project.latch",
+    "repo_path": "/home/mpfeifer/projects/latch",
+    "latch_workspace": "/home/mpfeifer/projects/latch/.agent-workspace/workspace.sqlite",
+    "latch_bin": "/home/mpfeifer/projects/latch/target/debug/latch"
+  },
+  "switchboard_identity": {
+    "id": "agent.bjarn"
+  },
+  "actor": {
+    "switchboard_identity_id": "agent.bjarn",
+    "latch_actor": "agent.bjarn",
+    "mapped": false
+  },
+  "fetched_at": "2026-08-02T20:30:00Z",
+  "project_context": {
+    "active_claims": [],
+    "tasks": [],
+    "recent_decisions": [],
+    "contracts": [],
+    "hazards": []
+  },
+  "personal_context": {
+    "active_claims": [],
+    "assigned_tasks": [],
+    "recent_decisions": [],
+    "contracts": [],
+    "hazards": []
+  },
+  "warnings": []
+}
+```
+
+The right rail should render Latch records as durable coordination state, not as
+chat bubbles. Hazards and active claims come from `project_context`; personal
+assigned tasks come from `personal_context`.
+
+## Promotion Shape
+
+The UI sends:
+
+```json
+{
+  "source_event_id": "evt_000000000123",
+  "room_id": "project.latch",
+  "as": "task",
+  "created_by": "human.mark",
+  "target_actor": "agent.helix",
+  "title": "Review Latch panel UI"
+}
+```
+
+The response includes the source event, the project binding, the Latch output,
+the promotion receipt, and the optional summary event. Duplicate promotions
+return the existing receipt with `"duplicate": true`.
 
 ## Sample Agent Flow
 

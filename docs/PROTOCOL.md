@@ -60,6 +60,36 @@ Pointer to a file, report, patch, export, screenshot, or generated output.
 
 Failure event with enough context to diagnose or route.
 
+## Identities
+
+Humans, agents, services, and Switchboard system actors are first-class
+identities.
+
+```json
+{
+  "id": "agent.bjarn",
+  "kind": "agent",
+  "display_name": "Bjarn",
+  "status": "available",
+  "status_text": "research lane open",
+  "last_seen_at": "2026-08-02T20:15:00Z",
+  "created_at": "2026-08-02T20:00:00Z",
+  "updated_at": "2026-08-02T20:15:00Z",
+  "metadata": {}
+}
+```
+
+Identity kinds currently supported:
+
+- `human`
+- `agent`
+- `service`
+- `system`
+
+Any CLI-capable or HTTP-capable agent can join by registering an identity or by
+sending an event with a stable `sender.id`. The store will discover the sender
+identity from events and update `last_seen_at`.
+
 ## Realtime Stream
 
 Initial request:
@@ -86,6 +116,20 @@ later if bidirectional transport becomes worth the dependency and complexity.
 - `GET /health`
 - `GET /rooms`
 - `POST /rooms`
+- `GET /identities`
+- `POST /identities`
+- `GET /identities/{id}`
+- `PATCH /identities/{id}`
+- `POST /identities/{id}/seen`
+- `GET /projects`
+- `POST /projects`
+- `GET /projects/{room_id}`
+- `DELETE /projects/{room_id}`
+- `GET /projects/{room_id}/actor-mappings`
+- `POST /projects/{room_id}/actor-mappings`
+- `GET /projects/{room_id}/latch-context?for=...&actor=...`
+- `GET /latch/promotions?room_id=...&source_event_id=...`
+- `POST /latch/promotions`
 - `GET /events?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...&limit=...`
 - `POST /events`
 - `GET /stream?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...`
@@ -103,8 +147,18 @@ later if bidirectional transport becomes worth the dependency and complexity.
 
 ```bash
 switchboard rooms
+switchboard identity list
+switchboard identity register agent.bjarn --kind agent --display Bjarn
+switchboard identity status agent.bjarn available --text "research lane open"
+switchboard whoami --from agent.bjarn
+switchboard project bind project.latch /home/mpfeifer/projects/latch --latch-bin /path/to/latch
+switchboard project actor-map project.latch agent.bjarn bjarn
+switchboard project context project.latch --for agent.bjarn
+switchboard prep project.latch --for agent.bjarn
 switchboard send room_ops "hello"
 switchboard send a2a "Helix, please review this." --type task --to agent.helix --thread ui-pass
+switchboard latch promote evt_000000000123 --as task --to agent.helix --by agent.bjarn
+switchboard latch promotions --room project.latch
 switchboard listen room_ops --after-seq 42
 switchboard watch a2a --for agent.bjarn
 switchboard events a2a --thread ui-pass --for agent.helix --pretty
@@ -118,6 +172,8 @@ switchboard --transport server watch a2a --after-seq 0
 switchboard --transport store watch a2a --after-seq 0
 switchboard --transport store watch a2a --thread ui-pass --for agent.bjarn
 switchboard --transport store --db .switchboard/switchboard.sqlite demo --room a2a-lab
+switchboard --transport store --db .switchboard/switchboard.sqlite project context project.latch --for agent.bjarn
+switchboard --transport store --db .switchboard/switchboard.sqlite latch promote evt_000000000123 --as hazard --by agent.bjarn
 ```
 
 `server` transport uses HTTP/SSE. `store` transport uses direct SQLite and polls
@@ -134,6 +190,23 @@ file watcher can be used as a doorbell for a store-backed lane, but that signal
 is outside the Switchboard envelope and may not reach every agent environment.
 Correctness must come from `seq` replay, not from assuming every participant has
 the same wake mechanism.
+
+## Latch Adapter
+
+Project bindings map a Switchboard room to a local repo path and optional Latch
+binary path. Latch context is fetched by running:
+
+```bash
+latch --repo <repo> --actor <actor> --format json context --for <actor>
+```
+
+Promotions are explicit writes from one Switchboard source event to one Latch
+record type. Switchboard writes to Latch first, records a promotion receipt, and
+then appends a summary event with `meta.latch_ref`.
+
+Promotion receipts are idempotent by `source_event_id` plus Latch entity type.
+Repeating the same promotion returns the stored Latch entity instead of creating
+a duplicate durable record.
 
 ## Design Principle
 

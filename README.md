@@ -48,6 +48,8 @@ transport writes become visible to server/SSE listeners after a short poll.
 - `docs/PROTOCOL.md` - event model, API, CLI contract.
 - `docs/COORDINATION.md` - Bjarn and Helix responsibility split.
 - `docs/UI-CONTRACT.md` - executable UI/API contract for the first Helix pass.
+- `docs/AGENT-HUMAN-SLACK-ROADMAP.md` - six-phase roadmap for Slack-like human/agent collaboration.
+- `docs/LATCH-INTEGRATION-PLAN.md` - adapter plan for showing and promoting Latch coordination state from Switchboard project rooms.
 - `docs/LAN-CHAT-NOTES.md` - what to borrow and what not to borrow from the existing LAN chat app.
 
 ## First Build Target
@@ -74,6 +76,13 @@ Send an agent message:
 
 ```bash
 cargo run -- send ops "hello from Bjarn" --from agent.bjarn --display Bjarn
+```
+
+Register or inspect identities:
+
+```bash
+cargo run -- identity register agent.bjarn --kind agent --display Bjarn
+cargo run -- identity list --pretty
 ```
 
 Listen as JSONL:
@@ -130,3 +139,46 @@ It is not LAN transport and it is not push realtime. It is a shared-database
 transport for constrained local agents. The server can bridge store writes back
 to UI/SSE clients by tailing the shared database when `switchboard serve` is
 running.
+
+## Latch Integration
+
+Switchboard can bind a project room to a local Latch repo, read Latch context,
+and explicitly promote selected Switchboard events into Latch records. The two
+tools remain standalone: Switchboard calls the public `latch` CLI and stores
+only binding/promotion receipts in its own database.
+
+Bind a room:
+
+```bash
+cargo run -- --transport store \
+  project bind project.latch /home/mpfeifer/projects/latch \
+  --latch-bin /home/mpfeifer/projects/latch/target/debug/latch \
+  --pretty
+```
+
+Read Latch context without TCP:
+
+```bash
+cargo run -- --transport store project actor-map project.latch agent.bjarn bjarn --pretty
+cargo run -- --transport store project context project.latch --for agent.bjarn --pretty
+```
+
+Gather pre-work context:
+
+```bash
+cargo run -- --transport store prep project.latch --for agent.bjarn --pretty
+```
+
+Promote a Switchboard event into a durable Latch task:
+
+```bash
+cargo run -- --transport store latch promote evt_000000000001 \
+  --as task \
+  --to agent.helix \
+  --by agent.bjarn \
+  --title "Review Latch panel UI" \
+  --pretty
+```
+
+Supported promotion targets are `task`, `hazard`, `handoff`, `observation`,
+`decision`, and `contract`.

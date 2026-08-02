@@ -111,6 +111,13 @@
       color: var(--text);
     }
 
+    .room.project::after {
+      content: " latch";
+      float: right;
+      color: var(--accent);
+      font-size: 0.72rem;
+    }
+
     .main {
       display: grid;
       grid-template-rows: auto 1fr auto;
@@ -184,10 +191,50 @@
       font-size: 0.78rem;
     }
 
+    .target {
+      color: var(--muted);
+      font-size: 0.78rem;
+      white-space: nowrap;
+    }
+
     .text {
       margin-top: 3px;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
+    }
+
+    .badges, .event-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    .badge {
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      color: var(--muted);
+      padding: 2px 6px;
+      font: 0.74rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .badge.latch {
+      color: var(--accent);
+      border-color: rgba(72, 199, 184, 0.45);
+    }
+
+    .event-actions button, .context button {
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 4px 8px;
+      cursor: pointer;
+      font-size: 0.78rem;
+    }
+
+    .event-actions button:hover, .context button:hover {
+      border-color: var(--accent);
     }
 
     .composer {
@@ -195,7 +242,7 @@
       background: #151922;
       padding: 12px;
       display: grid;
-      grid-template-columns: 150px 130px 1fr auto;
+      grid-template-columns: 150px 130px 150px 1fr auto;
       gap: 8px;
     }
 
@@ -228,6 +275,24 @@
       font-size: 0.95rem;
     }
 
+    .context-block {
+      border-top: 1px solid rgba(52, 60, 76, 0.55);
+      margin-top: 14px;
+      padding-top: 14px;
+    }
+
+    .context-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .context-head h3 {
+      margin: 0;
+    }
+
     .metric {
       display: flex;
       justify-content: space-between;
@@ -239,6 +304,59 @@
     .metric strong {
       color: var(--text);
       font-weight: 650;
+    }
+
+    .bind-form {
+      display: grid;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .bind-form input {
+      width: 100%;
+      min-width: 0;
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 8px 10px;
+      outline: none;
+    }
+
+    .context-section {
+      margin-top: 12px;
+    }
+
+    .context-section h4 {
+      color: var(--muted);
+      font-size: 0.75rem;
+      font-weight: 700;
+      margin: 0 0 6px;
+      text-transform: uppercase;
+    }
+
+    .context-item {
+      border: 1px solid rgba(52, 60, 76, 0.7);
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 6px;
+      background: rgba(34, 40, 52, 0.48);
+    }
+
+    .context-item strong {
+      display: block;
+      overflow-wrap: anywhere;
+    }
+
+    .context-item span {
+      color: var(--muted);
+      display: block;
+      font-size: 0.78rem;
+      margin-top: 2px;
+      overflow-wrap: anywhere;
+    }
+
+    .context-item.hazard {
+      border-color: rgba(240, 111, 111, 0.55);
     }
 
     .empty {
@@ -261,7 +379,7 @@
         <h1>Switchboard</h1>
         <span class="status-pill" id="health">local</span>
       </div>
-      <div class="rooms">
+      <div class="rooms" id="rooms-list">
         <div class="section-label">System</div>
         <button class="room active" data-room="ops"># ops</button>
         <button class="room" data-room="attention"># attention</button>
@@ -286,7 +404,7 @@
       </section>
 
       <form class="composer" id="composer">
-        <input id="sender" value="mark" aria-label="Sender">
+        <input id="sender" value="human.mark" aria-label="Sender">
         <select id="type" aria-label="Event type">
           <option value="chat">chat</option>
           <option value="task">task</option>
@@ -296,6 +414,9 @@
           <option value="status">status</option>
           <option value="artifact">artifact</option>
           <option value="error">error</option>
+        </select>
+        <select id="target" aria-label="Target">
+          <option value="room"># ops</option>
         </select>
         <textarea id="text" placeholder="Message Switchboard"></textarea>
         <button type="submit">Send</button>
@@ -307,8 +428,31 @@
       <div class="metric"><span>Room</span><strong id="ctx-room">ops</strong></div>
       <div class="metric"><span>Events</span><strong id="ctx-events">0</strong></div>
       <div class="metric"><span>Latest Seq</span><strong id="ctx-seq">0</strong></div>
+      <div class="metric"><span>Identities</span><strong id="ctx-identities">0</strong></div>
       <div class="metric"><span>Mode</span><strong id="ctx-mode">local</strong></div>
-      <div class="empty">Typed events render distinctly. Status can stay visible to agents while remaining visually quiet for humans.</div>
+      <div class="context-block">
+        <div class="context-head">
+          <h3>Project</h3>
+          <button type="button" id="refresh-project">Refresh</button>
+        </div>
+        <div class="metric"><span>Binding</span><strong id="ctx-binding">none</strong></div>
+        <div class="metric"><span>Repo</span><strong id="ctx-repo">-</strong></div>
+        <div class="metric"><span>Actor</span><strong id="ctx-actor">-</strong></div>
+        <form class="bind-form" id="bind-form">
+          <input id="bind-repo" placeholder="/home/mpfeifer/projects/name" aria-label="Repo path">
+          <input id="bind-latch-bin" placeholder="/home/mpfeifer/projects/latch/target/debug/latch" aria-label="Latch binary path">
+          <button type="submit">Bind</button>
+        </form>
+      </div>
+      <div class="context-block">
+        <div class="context-head">
+          <h3>Latch</h3>
+          <button type="button" id="refresh-latch">Refresh</button>
+        </div>
+        <div id="latch-panel">
+          <div class="empty">No Latch binding.</div>
+        </div>
+      </div>
     </aside>
   </div>
 
@@ -321,17 +465,33 @@
     const ctxRoom = document.getElementById('ctx-room');
     const ctxEvents = document.getElementById('ctx-events');
     const ctxSeq = document.getElementById('ctx-seq');
+    const ctxIdentities = document.getElementById('ctx-identities');
     const ctxMode = document.getElementById('ctx-mode');
     const composer = document.getElementById('composer');
     const text = document.getElementById('text');
     const sender = document.getElementById('sender');
     const type = document.getElementById('type');
+    const target = document.getElementById('target');
+    const roomsList = document.getElementById('rooms-list');
+    const ctxBinding = document.getElementById('ctx-binding');
+    const ctxRepo = document.getElementById('ctx-repo');
+    const ctxActor = document.getElementById('ctx-actor');
+    const bindForm = document.getElementById('bind-form');
+    const bindRepo = document.getElementById('bind-repo');
+    const bindLatchBin = document.getElementById('bind-latch-bin');
+    const refreshProject = document.getElementById('refresh-project');
+    const refreshLatch = document.getElementById('refresh-latch');
+    const latchPanel = document.getElementById('latch-panel');
 
     let room = 'ops';
     let source = null;
     let seen = new Set();
     let count = 0;
     let maxSeq = 0;
+    let identities = [];
+    let rooms = [];
+    let projects = [];
+    let currentProject = null;
 
     function connect() {
       if (source) source.close();
@@ -345,6 +505,8 @@
       ctxEvents.textContent = String(count);
       ctxSeq.textContent = String(maxSeq);
       latest.textContent = 'seq 0';
+      refreshTargets();
+      refreshProjectState();
       source = new EventSource(`/stream?room_id=${encodeURIComponent(room)}&after_seq=0`);
       source.addEventListener('switchboard.event', (msg) => {
         const event = JSON.parse(msg.data);
@@ -375,15 +537,106 @@
           <div class="event-head">
             <span class="sender"></span>
             <span class="time"></span>
+            <span class="target"></span>
           </div>
           <div class="text"></div>
+          <div class="badges"></div>
+          <div class="event-actions"></div>
         </div>
       `;
       row.querySelector('.sender').textContent = event.sender.display_name;
       row.querySelector('.time').textContent = event.created_at;
+      row.querySelector('.target').textContent = formatTarget(event.target);
       row.querySelector('.text').textContent = textValue;
+      renderBadges(row.querySelector('.badges'), event);
+      renderEventActions(row.querySelector('.event-actions'), event);
       feed.appendChild(row);
       feed.scrollTop = feed.scrollHeight;
+    }
+
+    function renderBadges(container, event) {
+      const latchRef = event.meta && event.meta.latch_ref;
+      if (!latchRef) return;
+      const badge = document.createElement('span');
+      badge.className = 'badge latch';
+      badge.textContent = `${latchRef.entity_type}:${latchRef.entity_id}`;
+      badge.title = latchRef.repo_path || '';
+      container.appendChild(badge);
+    }
+
+    function renderEventActions(container, event) {
+      if (!currentProject || event.meta && event.meta.latch_ref) return;
+      ['task', 'decision', 'hazard', 'handoff'].forEach((kind) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = kind;
+        button.addEventListener('click', () => promoteEvent(event, kind));
+        container.appendChild(button);
+      });
+    }
+
+    function selectedTarget() {
+      if (target.value === 'room') {
+        return { kind: 'room', id: room };
+      }
+      const selected = target.selectedOptions[0];
+      return {
+        kind: selected && selected.dataset.kind ? selected.dataset.kind : 'agent',
+        id: target.value
+      };
+    }
+
+    function formatTarget(targetValue) {
+      if (!targetValue) return '';
+      if (targetValue.kind === 'room') return `to #${targetValue.id}`;
+      return `to ${targetValue.id}`;
+    }
+
+    function senderInfo() {
+      const from = sender.value.trim() || 'human.mark';
+      const identity = identities.find((item) => item.id === from);
+      return {
+        id: from,
+        kind: identity ? identity.kind : inferKind(from),
+        display_name: identity ? identity.display_name : from
+      };
+    }
+
+    function inferKind(id) {
+      if (id.startsWith('human.')) return 'human';
+      if (id.startsWith('service.')) return 'service';
+      if (id.startsWith('system.')) return 'system';
+      return 'agent';
+    }
+
+    function refreshTargets() {
+      const previous = target.value;
+      target.innerHTML = '';
+      const roomOption = document.createElement('option');
+      roomOption.value = 'room';
+      roomOption.textContent = `# ${room}`;
+      roomOption.dataset.kind = 'room';
+      target.appendChild(roomOption);
+
+      identities.forEach((identity) => {
+        const option = document.createElement('option');
+        option.value = identity.id;
+        option.dataset.kind = identity.kind;
+        option.textContent = `${identity.display_name} (${identity.id})`;
+        target.appendChild(option);
+      });
+
+      if ([...target.options].some((option) => option.value === previous)) {
+        target.value = previous;
+      }
+    }
+
+    async function refreshIdentities() {
+      const res = await fetch('/identities');
+      if (!res.ok) return;
+      identities = await res.json();
+      ctxIdentities.textContent = String(identities.length);
+      refreshTargets();
     }
 
     async function refreshHealth() {
@@ -394,28 +647,193 @@
       ctxMode.textContent = data.bind_mode;
     }
 
-    document.querySelectorAll('.room').forEach((button) => {
-      button.addEventListener('click', () => {
-        document.querySelectorAll('.room').forEach((b) => b.classList.remove('active'));
-        button.classList.add('active');
-        room = button.dataset.room;
-        connect();
+    async function refreshRooms() {
+      const res = await fetch('/rooms');
+      if (!res.ok) return;
+      rooms = await res.json();
+      renderRooms();
+    }
+
+    async function refreshProjects() {
+      const res = await fetch('/projects');
+      if (!res.ok) return;
+      projects = await res.json();
+      renderRooms();
+      refreshProjectState();
+    }
+
+    function renderRooms() {
+      const projectIds = new Set(projects.map((project) => project.room_id));
+      roomsList.innerHTML = '<div class="section-label">Rooms</div>';
+      rooms.forEach((item) => {
+        const button = document.createElement('button');
+        button.className = `room${item.id === room ? ' active' : ''}${projectIds.has(item.id) ? ' project' : ''}`;
+        button.dataset.room = item.id;
+        button.textContent = `# ${item.id}`;
+        button.addEventListener('click', () => {
+          room = item.id;
+          renderRooms();
+          connect();
+        });
+        roomsList.appendChild(button);
       });
-    });
+    }
+
+    async function refreshProjectState() {
+      currentProject = projects.find((project) => project.room_id === room) || null;
+      ctxBinding.textContent = currentProject ? 'bound' : 'none';
+      ctxRepo.textContent = currentProject ? currentProject.repo_path : '-';
+      ctxActor.textContent = '-';
+      bindRepo.value = currentProject ? currentProject.repo_path : '';
+      bindLatchBin.value = currentProject && currentProject.latch_bin ? currentProject.latch_bin : '';
+      if (currentProject) {
+        await refreshLatchContext();
+      } else {
+        latchPanel.innerHTML = '<div class="empty">No Latch binding.</div>';
+      }
+    }
+
+    async function refreshLatchContext() {
+      if (!currentProject) return;
+      latchPanel.innerHTML = '<div class="empty">Loading Latch context.</div>';
+      const from = sender.value.trim() || 'human.mark';
+      const res = await fetch(`/projects/${encodeURIComponent(room)}/latch-context?for=${encodeURIComponent(from)}`);
+      if (!res.ok) {
+        latchPanel.innerHTML = '<div class="empty">Latch context unavailable.</div>';
+        return;
+      }
+      const data = await res.json();
+      ctxActor.textContent = data.actor ? data.actor.latch_actor : '-';
+      renderLatchPanel(data);
+    }
+
+    function renderLatchPanel(data) {
+      const projectContext = data.project_context || {};
+      const personalContext = data.personal_context || {};
+      latchPanel.innerHTML = '';
+      renderContextSection('Hazards', projectContext.hazards || [], item => ({
+        title: item.body || item.id,
+        meta: `${item.author || ''} ${item.created_at || ''}`.trim(),
+        className: 'hazard'
+      }));
+      renderContextSection('My Tasks', personalContext.assigned_tasks || [], item => ({
+        title: item.title || item.id,
+        meta: `${item.status || ''} ${item.priority || ''} ${item.assigned_to || ''}`.trim()
+      }));
+      renderContextSection('Claims', projectContext.active_claims || [], item => ({
+        title: item.path || item.id,
+        meta: `${item.owner || ''} expires ${item.expires_at || ''}`.trim()
+      }));
+      renderContextSection('Decisions', projectContext.recent_decisions || [], item => ({
+        title: item.title || item.id,
+        meta: `${item.status || ''} ${item.created_at || ''}`.trim()
+      }));
+      renderContextSection('Contracts', projectContext.contracts || [], item => ({
+        title: `${item.name || item.id} ${item.version || ''}`.trim(),
+        meta: `${item.format || ''} ${item.owner || ''}`.trim()
+      }));
+      if (!latchPanel.children.length) {
+        latchPanel.innerHTML = '<div class="empty">Latch context is empty.</div>';
+      }
+    }
+
+    function renderContextSection(label, items, shape) {
+      if (!items.length) return;
+      const section = document.createElement('section');
+      section.className = 'context-section';
+      const heading = document.createElement('h4');
+      heading.textContent = label;
+      section.appendChild(heading);
+      items.forEach((item) => {
+        const shaped = shape(item);
+        const div = document.createElement('div');
+        div.className = `context-item ${shaped.className || ''}`;
+        const title = document.createElement('strong');
+        title.textContent = shaped.title;
+        const meta = document.createElement('span');
+        meta.textContent = shaped.meta;
+        div.appendChild(title);
+        div.appendChild(meta);
+        section.appendChild(div);
+      });
+      latchPanel.appendChild(section);
+    }
+
+    async function bindProject(event) {
+      event.preventDefault();
+      const repoPath = bindRepo.value.trim();
+      if (!repoPath) return;
+      const latchBin = bindLatchBin.value.trim();
+      const res = await fetch('/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          room_id: room,
+          repo_path: repoPath,
+          latch_bin: latchBin || null,
+          created_by: sender.value.trim() || 'human.mark'
+        })
+      });
+      if (!res.ok) {
+        latchPanel.innerHTML = '<div class="empty">Project bind failed.</div>';
+        return;
+      }
+      await refreshProjects();
+    }
+
+    async function promoteEvent(sourceEvent, asType) {
+      if (!currentProject) return;
+      const textValue = sourceEvent.body && sourceEvent.body.text ? sourceEvent.body.text : '';
+      const payload = {
+        source_event_id: sourceEvent.id,
+        room_id: room,
+        as: asType,
+        created_by: sender.value.trim() || 'human.mark',
+        title: firstLine(textValue)
+      };
+      if (asType === 'task') {
+        const fallback = sourceEvent.target && sourceEvent.target.kind === 'agent' ? sourceEvent.target.id : 'agent.local';
+        const assignee = window.prompt('Task assignee', fallback);
+        if (!assignee) return;
+        payload.target_actor = assignee;
+      }
+      if (asType === 'decision') {
+        const title = window.prompt('Decision title', payload.title || 'Switchboard decision');
+        if (!title) return;
+        payload.title = title;
+      }
+      const preview = `Promote ${sourceEvent.id} as ${asType}?\nRepo: ${currentProject.repo_path}\nActor: ${payload.created_by}`;
+      if (!window.confirm(preview)) return;
+      const res = await fetch('/latch/promotions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        latchPanel.innerHTML = '<div class="empty">Promotion failed.</div>';
+        return;
+      }
+      await refreshLatchContext();
+    }
+
+    function firstLine(value) {
+      const line = (value || '').split('\n')[0].trim();
+      return line.length > 96 ? `${line.slice(0, 93)}...` : line;
+    }
 
     composer.addEventListener('submit', async (event) => {
       event.preventDefault();
       const bodyText = text.value.trim();
       if (!bodyText) return;
-      const from = sender.value.trim() || 'mark';
+      const senderValue = senderInfo();
       await fetch('/events', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           room_id: room,
           type: type.value,
-          sender: { id: from, kind: 'human', display_name: from },
-          target: { kind: 'room', id: room },
+          sender: senderValue,
+          target: selectedTarget(),
           body: { text: bodyText },
           meta: { client: 'switchboard-ui' }
         })
@@ -423,9 +841,20 @@
       text.value = '';
     });
 
-    refreshHealth();
-    connect();
+    bindForm.addEventListener('submit', bindProject);
+    refreshProject.addEventListener('click', refreshProjects);
+    refreshLatch.addEventListener('click', refreshLatchContext);
+    sender.addEventListener('change', refreshLatchContext);
+
+    async function init() {
+      await refreshHealth();
+      await refreshIdentities();
+      await refreshRooms();
+      await refreshProjects();
+      connect();
+    }
+
+    init();
   </script>
 </body>
 </html>
-

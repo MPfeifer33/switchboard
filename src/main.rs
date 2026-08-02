@@ -6,13 +6,13 @@ use axum::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         Html, IntoResponse, Response,
     },
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{SecondsFormat, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{stream, Stream, StreamExt};
-use rusqlite::{params, Connection, Error as SqlError, ErrorCode};
+use rusqlite::{params, Connection, Error as SqlError, ErrorCode, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -21,6 +21,7 @@ use std::{
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
+    process::Command as ProcessCommand,
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -42,6 +43,7 @@ const EVENT_TYPES: &[&str] = &[
     "artifact",
     "error",
 ];
+const IDENTITY_KINDS: &[&str] = &["human", "agent", "service", "system"];
 
 #[derive(Parser, Debug)]
 #[command(name = "switchboard")]
@@ -166,6 +168,52 @@ enum Command {
         #[arg(long)]
         pretty: bool,
     },
+    #[command(about = "Manage human, agent, service, and system identities")]
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
+    #[command(about = "Manage project rooms bound to local Latch repos")]
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
+    #[command(about = "Promote Switchboard events into explicit Latch records")]
+    Latch {
+        #[command(subcommand)]
+        command: LatchCommand,
+    },
+    #[command(about = "Gather recent room events and Latch context before work")]
+    Prep {
+        /// Bound project room id.
+        project: String,
+
+        /// Switchboard identity to prepare context for.
+        #[arg(long = "for", default_value = "agent.local")]
+        for_id: String,
+
+        /// Optional explicit Latch actor override.
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Number of recent Switchboard events to include.
+        #[arg(long, default_value_t = 25)]
+        limit: i64,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Show one identity by sender id")]
+    Whoami {
+        /// Identity id to show.
+        #[arg(long = "from", default_value = "agent.local")]
+        from_id: String,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
     #[command(about = "Fetch historical events without staying connected")]
     Events {
         /// Optional room filter.
@@ -217,6 +265,255 @@ enum Command {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum ProjectCommand {
+    #[command(about = "Bind a Switchboard room to a local Latch repo")]
+    Bind {
+        /// Switchboard room id.
+        room: String,
+
+        /// Local repository path with a Latch workspace.
+        repo: PathBuf,
+
+        /// Identity creating the binding.
+        #[arg(long = "by", default_value = "human.mark")]
+        created_by: String,
+
+        /// Optional path to the latch binary for this project.
+        #[arg(long)]
+        latch_bin: Option<PathBuf>,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "List bound projects")]
+    List {
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Show one project binding")]
+    Show {
+        /// Switchboard room id.
+        room: String,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Remove a project binding")]
+    Unbind {
+        /// Switchboard room id.
+        room: String,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Fetch Latch context for a bound project room")]
+    Context {
+        /// Switchboard room id.
+        room: String,
+
+        /// Switchboard identity to fetch context for.
+        #[arg(long = "for", default_value = "agent.local")]
+        for_id: String,
+
+        /// Optional explicit Latch actor override.
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Map a Switchboard identity to a Latch actor for one project")]
+    ActorMap {
+        /// Switchboard room id.
+        room: String,
+
+        /// Switchboard identity id.
+        identity: String,
+
+        /// Latch actor id.
+        actor: String,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "List actor mappings for one project")]
+    ActorList {
+        /// Switchboard room id.
+        room: String,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
+enum LatchCommand {
+    #[command(about = "Promote a Switchboard event into a durable Latch record")]
+    Promote {
+        /// Source Switchboard event id, such as evt_000000000123.
+        source_event_id: String,
+
+        /// Optional bound project room. Defaults to the event's room.
+        #[arg(long)]
+        room: Option<String>,
+
+        /// Latch record type to create.
+        #[arg(long = "as", value_enum)]
+        as_type: LatchPromotionKind,
+
+        /// Switchboard identity creating the durable record.
+        #[arg(long = "by", default_value = "agent.local")]
+        created_by: String,
+
+        /// Optional explicit Latch actor override.
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Task assignee or contract consumer override.
+        #[arg(long = "to")]
+        target_actor: Option<String>,
+
+        /// Durable record title. Derived from the event text when omitted.
+        #[arg(long)]
+        title: Option<String>,
+
+        /// Durable record body. Derived from the event text when omitted.
+        #[arg(long)]
+        body: Option<String>,
+
+        /// Task priority.
+        #[arg(long)]
+        priority: Option<String>,
+
+        /// Contract name for --as contract.
+        #[arg(long)]
+        contract_name: Option<String>,
+
+        /// Contract version for --as contract.
+        #[arg(long)]
+        contract_version: Option<String>,
+
+        /// Contract body format for --as contract.
+        #[arg(long, default_value = "text")]
+        contract_format: String,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "List Switchboard-to-Latch promotions")]
+    Promotions {
+        /// Optional room filter.
+        #[arg(long)]
+        room: Option<String>,
+
+        /// Optional source event id filter.
+        #[arg(long)]
+        source_event_id: Option<String>,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LatchPromotionKind {
+    Task,
+    Hazard,
+    Handoff,
+    Observation,
+    Decision,
+    Contract,
+}
+
+#[derive(Subcommand, Debug)]
+enum IdentityCommand {
+    #[command(about = "List known identities")]
+    List {
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Register or update an identity")]
+    Register {
+        /// Stable identity id, such as agent.bjarn or human.mark.
+        id: String,
+
+        /// Identity kind: human, agent, service, or system.
+        #[arg(long, default_value = "agent")]
+        kind: String,
+
+        /// Human-readable display name.
+        #[arg(long)]
+        display: Option<String>,
+
+        /// Presence/status value.
+        #[arg(long, default_value = "available")]
+        status: String,
+
+        /// Optional status text.
+        #[arg(long)]
+        text: Option<String>,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Show one identity")]
+    Show {
+        /// Identity id.
+        id: String,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Update identity presence/status")]
+    Status {
+        /// Identity id.
+        id: String,
+
+        /// Presence/status value.
+        status: String,
+
+        /// Optional status text.
+        #[arg(long)]
+        text: Option<String>,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Mark an identity as seen now")]
+    Seen {
+        /// Identity id.
+        id: String,
+
+        /// Optional presence/status value.
+        #[arg(long)]
+        status: Option<String>,
+
+        /// Optional status text.
+        #[arg(long)]
+        text: Option<String>,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
 #[derive(Clone)]
 struct AppState {
     store: Arc<Mutex<Store>>,
@@ -264,10 +561,89 @@ struct Room {
     created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectBinding {
+    room_id: String,
+    repo_path: String,
+    latch_workspace: String,
+    latch_bin: Option<String>,
+    created_by: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LatchActorMapping {
+    switchboard_identity_id: String,
+    repo_path: String,
+    latch_actor: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LatchActorResolution {
+    switchboard_identity_id: String,
+    latch_actor: String,
+    mapped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Identity {
+    id: String,
+    kind: String,
+    display_name: String,
+    status: String,
+    status_text: Option<String>,
+    last_seen_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+    metadata: Value,
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateRoomRequest {
     id: String,
     name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BindProjectRequest {
+    room_id: String,
+    repo_path: String,
+    latch_bin: Option<String>,
+    created_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SetActorMappingRequest {
+    switchboard_identity_id: String,
+    latch_actor: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CreateIdentityRequest {
+    id: String,
+    kind: Option<String>,
+    display_name: Option<String>,
+    status: Option<String>,
+    status_text: Option<String>,
+    metadata: Option<Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct UpdateIdentityRequest {
+    kind: Option<String>,
+    display_name: Option<String>,
+    status: Option<String>,
+    status_text: Option<String>,
+    metadata: Option<Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SeenIdentityRequest {
+    status: Option<String>,
+    status_text: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -281,6 +657,85 @@ struct CreateEventRequest {
     body: Option<Value>,
     meta: Option<Value>,
     text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectContextResponse {
+    ok: bool,
+    project: ProjectBinding,
+    switchboard_identity: Option<Identity>,
+    actor: LatchActorResolution,
+    fetched_at: String,
+    project_context: Value,
+    personal_context: Value,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LatchPromotion {
+    source_event_id: String,
+    source_seq: i64,
+    room_id: String,
+    source_thread_id: Option<String>,
+    repo_path: String,
+    latch_entity_type: String,
+    latch_entity_id: String,
+    summary_event_id: Option<String>,
+    created_by: String,
+    latch_actor: String,
+    created_at: String,
+}
+
+struct NewLatchPromotion<'a> {
+    source_event_id: &'a str,
+    source_seq: i64,
+    room_id: &'a str,
+    source_thread_id: Option<&'a str>,
+    repo_path: &'a str,
+    latch_entity_type: &'a str,
+    latch_entity_id: &'a str,
+    created_by: &'a str,
+    latch_actor: &'a str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PromoteLatchRequest {
+    source_event_id: String,
+    room_id: Option<String>,
+    #[serde(rename = "as")]
+    as_type: LatchPromotionKind,
+    created_by: Option<String>,
+    latch_actor: Option<String>,
+    target_actor: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    priority: Option<String>,
+    contract_name: Option<String>,
+    contract_version: Option<String>,
+    contract_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PromoteLatchResponse {
+    ok: bool,
+    duplicate: bool,
+    project: ProjectBinding,
+    source_event: SwitchEvent,
+    promotion: LatchPromotion,
+    latch_output: Value,
+    summary_event: Option<SwitchEvent>,
+    summary_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PrepResponse {
+    ok: bool,
+    project: ProjectBinding,
+    actor: LatchActorResolution,
+    events: Vec<SwitchEvent>,
+    project_context: Value,
+    personal_context: Value,
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,6 +755,19 @@ struct StreamQuery {
     target_kind: Option<String>,
     target_id: Option<String>,
     after_seq: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectContextQuery {
+    #[serde(rename = "for")]
+    for_id: Option<String>,
+    actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromotionsQuery {
+    room_id: Option<String>,
+    source_event_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -378,6 +846,32 @@ fn main() -> Result<()> {
             true,
         ),
         Command::Rooms { pretty } => cli_rooms(args.transport, &args.server, &args.db, pretty),
+        Command::Identity { command } => {
+            cli_identity(args.transport, &args.server, &args.db, command)
+        }
+        Command::Project { command } => {
+            cli_project(args.transport, &args.server, &args.db, command)
+        }
+        Command::Latch { command } => cli_latch(args.transport, &args.server, &args.db, command),
+        Command::Prep {
+            project,
+            for_id,
+            actor,
+            limit,
+            pretty,
+        } => cli_prep(
+            args.transport,
+            &args.server,
+            &args.db,
+            project,
+            for_id,
+            actor,
+            limit,
+            pretty,
+        ),
+        Command::Whoami { from_id, pretty } => {
+            cli_identity_show(args.transport, &args.server, &args.db, from_id, pretty)
+        }
         Command::Events {
             room,
             after,
@@ -436,6 +930,26 @@ async fn serve(bind: String, db_path: PathBuf, lan: bool) -> Result<()> {
         .route("/", get(ui_index))
         .route("/health", get(health))
         .route("/rooms", get(list_rooms).post(create_room))
+        .route("/identities", get(list_identities).post(create_identity))
+        .route("/identities/{id}", get(get_identity).patch(update_identity))
+        .route("/identities/{id}/seen", post(mark_identity_seen))
+        .route("/projects", get(list_projects).post(bind_project))
+        .route(
+            "/projects/{room_id}",
+            get(get_project).delete(unbind_project),
+        )
+        .route(
+            "/projects/{room_id}/actor-mappings",
+            get(list_project_actor_mappings).post(set_project_actor_mapping),
+        )
+        .route(
+            "/projects/{room_id}/latch-context",
+            get(get_project_latch_context),
+        )
+        .route(
+            "/latch/promotions",
+            get(list_latch_promotions).post(promote_latch),
+        )
         .route("/events", get(list_events).post(create_event))
         .route("/stream", get(stream_events))
         .route("/export/thread/{thread_id}/md", get(export_thread_md))
@@ -494,6 +1008,128 @@ async fn create_room(
     })
     .map(Json)
     .into_response()
+}
+
+async fn list_identities(State(state): State<AppState>) -> Response {
+    with_store(&state, |store| store.list_identities())
+        .map(Json)
+        .into_response()
+}
+
+async fn create_identity(
+    State(state): State<AppState>,
+    Json(req): Json<CreateIdentityRequest>,
+) -> Response {
+    with_store(&state, |store| store.register_identity(req))
+        .map(Json)
+        .into_response()
+}
+
+async fn get_identity(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    with_store(&state, |store| store.identity_by_id(&id))
+        .map(Json)
+        .into_response()
+}
+
+async fn update_identity(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateIdentityRequest>,
+) -> Response {
+    with_store(&state, |store| store.update_identity(&id, req))
+        .map(Json)
+        .into_response()
+}
+
+async fn mark_identity_seen(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SeenIdentityRequest>,
+) -> Response {
+    with_store(&state, |store| store.mark_identity_seen(&id, req))
+        .map(Json)
+        .into_response()
+}
+
+async fn list_projects(State(state): State<AppState>) -> Response {
+    with_store(&state, |store| store.list_projects())
+        .map(Json)
+        .into_response()
+}
+
+async fn bind_project(
+    State(state): State<AppState>,
+    Json(req): Json<BindProjectRequest>,
+) -> Response {
+    with_store(&state, |store| store.bind_project(req))
+        .map(Json)
+        .into_response()
+}
+
+async fn get_project(State(state): State<AppState>, Path(room_id): Path<String>) -> Response {
+    with_store(&state, |store| store.project_by_room(&room_id))
+        .map(Json)
+        .into_response()
+}
+
+async fn unbind_project(State(state): State<AppState>, Path(room_id): Path<String>) -> Response {
+    with_store(&state, |store| store.unbind_project(&room_id))
+        .map(Json)
+        .into_response()
+}
+
+async fn list_project_actor_mappings(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+) -> Response {
+    with_store(&state, |store| store.list_project_actor_mappings(&room_id))
+        .map(Json)
+        .into_response()
+}
+
+async fn set_project_actor_mapping(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Json(req): Json<SetActorMappingRequest>,
+) -> Response {
+    with_store(&state, |store| {
+        store.set_project_actor_mapping(&room_id, req)
+    })
+    .map(Json)
+    .into_response()
+}
+
+async fn get_project_latch_context(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Query(q): Query<ProjectContextQuery>,
+) -> Response {
+    let for_id = q.for_id.unwrap_or_else(|| "agent.local".to_string());
+    with_store(&state, |store| {
+        store.project_latch_context(&room_id, &for_id, q.actor.as_deref())
+    })
+    .map(Json)
+    .into_response()
+}
+
+async fn list_latch_promotions(
+    State(state): State<AppState>,
+    Query(q): Query<PromotionsQuery>,
+) -> Response {
+    with_store(&state, |store| {
+        store.list_latch_promotions(q.room_id.as_deref(), q.source_event_id.as_deref())
+    })
+    .map(Json)
+    .into_response()
+}
+
+async fn promote_latch(
+    State(state): State<AppState>,
+    Json(req): Json<PromoteLatchRequest>,
+) -> Response {
+    with_store(&state, |store| store.promote_latch_event(req))
+        .map(Json)
+        .into_response()
 }
 
 async fn list_events(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> Response {
@@ -667,10 +1303,10 @@ fn event_matches(
     target_kind: Option<&str>,
     target_id: Option<&str>,
 ) -> bool {
-    let room_ok = room.map_or(true, |room| event.room_id == room);
-    let thread_ok = thread.map_or(true, |thread| event.thread_id.as_deref() == Some(thread));
-    let target_kind_ok = target_kind.map_or(true, |kind| event.target.kind == kind);
-    let target_id_ok = target_id.map_or(true, |id| event.target.id == id);
+    let room_ok = room.is_none_or(|room| event.room_id == room);
+    let thread_ok = thread.is_none_or(|thread| event.thread_id.as_deref() == Some(thread));
+    let target_kind_ok = target_kind.is_none_or(|kind| event.target.kind == kind);
+    let target_id_ok = target_id.is_none_or(|id| event.target.id == id);
     room_ok && thread_ok && target_kind_ok && target_id_ok
 }
 
@@ -756,6 +1392,18 @@ impl Store {
     fn init(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
+            CREATE TABLE IF NOT EXISTS identities (
+              id TEXT PRIMARY KEY,
+              kind TEXT NOT NULL,
+              display_name TEXT NOT NULL,
+              status TEXT NOT NULL,
+              status_text TEXT,
+              last_seen_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+
             CREATE TABLE IF NOT EXISTS rooms (
               id TEXT PRIMARY KEY,
               name TEXT NOT NULL,
@@ -777,11 +1425,54 @@ impl Store {
               meta_json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS project_bindings (
+              room_id TEXT PRIMARY KEY,
+              repo_path TEXT NOT NULL,
+              latch_bin TEXT,
+              created_by TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS latch_actor_mappings (
+              switchboard_identity_id TEXT NOT NULL,
+              repo_path TEXT NOT NULL,
+              latch_actor TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (switchboard_identity_id, repo_path)
+            );
+
+            CREATE TABLE IF NOT EXISTS latch_promotions (
+              source_event_id TEXT NOT NULL,
+              source_seq INTEGER NOT NULL,
+              room_id TEXT NOT NULL,
+              source_thread_id TEXT,
+              repo_path TEXT NOT NULL,
+              latch_entity_type TEXT NOT NULL,
+              latch_entity_id TEXT NOT NULL,
+              summary_event_id TEXT,
+              created_by TEXT NOT NULL,
+              latch_actor TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              PRIMARY KEY (source_event_id, repo_path, latch_entity_type)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_identities_kind ON identities(kind, id);
+            CREATE INDEX IF NOT EXISTS idx_identities_status ON identities(status, id);
             CREATE INDEX IF NOT EXISTS idx_events_room_seq ON events(room_id, seq);
             CREATE INDEX IF NOT EXISTS idx_events_thread_seq ON events(thread_id, seq);
             CREATE INDEX IF NOT EXISTS idx_events_target_seq ON events(target_kind, target_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_project_bindings_repo ON project_bindings(repo_path);
+            CREATE INDEX IF NOT EXISTS idx_latch_promotions_room ON latch_promotions(room_id, created_at);
             "#,
         )?;
+        self.seed_identity("system.switchboard", "system", "Switchboard", "available")?;
+        self.seed_identity("agent.local", "agent", "Local Agent", "offline")?;
+        self.seed_identity("human.mark", "human", "Mark", "offline")?;
+        self.seed_identity("agent.bjarn", "agent", "Bjarn", "offline")?;
+        self.seed_identity("agent.nix", "agent", "Nix", "offline")?;
+        self.seed_identity("agent.helix", "agent", "Helix", "offline")?;
         self.create_room("ops", Some("Operations"))?;
         self.create_room("attention", Some("Attention"))?;
         self.create_room("approvals", Some("Approvals"))?;
@@ -797,6 +1488,213 @@ impl Store {
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |row| {
                 row.get(0)
             })?)
+    }
+
+    fn seed_identity(&self, id: &str, kind: &str, display_name: &str, status: &str) -> Result<()> {
+        validate_id(id, "identity id")?;
+        validate_identity_kind(kind)?;
+        validate_status(status)?;
+        let now = now();
+        self.conn.execute(
+            r#"
+            INSERT OR IGNORE INTO identities (
+              id, kind, display_name, status, status_text,
+              last_seen_at, created_at, updated_at, metadata_json
+            )
+            VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?5, '{}')
+            "#,
+            params![id, kind, display_name, status, now],
+        )?;
+        Ok(())
+    }
+
+    fn register_identity(&self, req: CreateIdentityRequest) -> Result<Identity> {
+        validate_id(&req.id, "identity id")?;
+        let kind = req
+            .kind
+            .unwrap_or_else(|| infer_identity_kind(&req.id).to_string());
+        validate_identity_kind(&kind)?;
+        let display_name = req
+            .display_name
+            .unwrap_or_else(|| default_display_name(&req.id));
+        validate_display_name(&display_name)?;
+        let status = req.status.unwrap_or_else(|| "available".to_string());
+        validate_status(&status)?;
+        validate_status_text(req.status_text.as_deref())?;
+        let metadata = req.metadata.unwrap_or_else(|| json!({}));
+        let metadata_json = serde_json::to_string(&metadata)?;
+        let updated_at = now();
+
+        self.conn.execute(
+            r#"
+            INSERT INTO identities (
+              id, kind, display_name, status, status_text,
+              last_seen_at, created_at, updated_at, metadata_json
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6, ?7)
+            ON CONFLICT(id) DO UPDATE SET
+              kind = excluded.kind,
+              display_name = excluded.display_name,
+              status = excluded.status,
+              status_text = excluded.status_text,
+              updated_at = excluded.updated_at,
+              metadata_json = excluded.metadata_json
+            "#,
+            params![
+                req.id,
+                kind,
+                display_name,
+                status,
+                req.status_text,
+                updated_at,
+                metadata_json
+            ],
+        )?;
+        self.identity_by_id(&req.id)
+    }
+
+    fn update_identity(&self, id: &str, req: UpdateIdentityRequest) -> Result<Identity> {
+        validate_id(id, "identity id")?;
+        let existing = self.identity_by_id(id)?;
+        let kind = req.kind.unwrap_or(existing.kind);
+        validate_identity_kind(&kind)?;
+        let display_name = req.display_name.unwrap_or(existing.display_name);
+        validate_display_name(&display_name)?;
+        let status = req.status.unwrap_or(existing.status);
+        validate_status(&status)?;
+        let status_text = req.status_text.or(existing.status_text);
+        validate_status_text(status_text.as_deref())?;
+        let metadata = req.metadata.unwrap_or(existing.metadata);
+        let metadata_json = serde_json::to_string(&metadata)?;
+        let updated_at = now();
+
+        self.conn.execute(
+            r#"
+            UPDATE identities
+            SET kind = ?2,
+                display_name = ?3,
+                status = ?4,
+                status_text = ?5,
+                updated_at = ?6,
+                metadata_json = ?7
+            WHERE id = ?1
+            "#,
+            params![
+                id,
+                kind,
+                display_name,
+                status,
+                status_text,
+                updated_at,
+                metadata_json
+            ],
+        )?;
+        self.identity_by_id(id)
+    }
+
+    fn mark_identity_seen(&self, id: &str, req: SeenIdentityRequest) -> Result<Identity> {
+        validate_id(id, "identity id")?;
+        let now = now();
+        match self.identity_by_id(id) {
+            Ok(existing) => {
+                let status = req.status.unwrap_or(existing.status);
+                validate_status(&status)?;
+                let status_text = req.status_text.or(existing.status_text);
+                validate_status_text(status_text.as_deref())?;
+                self.conn.execute(
+                    r#"
+                    UPDATE identities
+                    SET status = ?2,
+                        status_text = ?3,
+                        last_seen_at = ?4,
+                        updated_at = ?4
+                    WHERE id = ?1
+                    "#,
+                    params![id, status, status_text, now],
+                )?;
+            }
+            Err(err) if is_sqlite_not_found(&err) => {
+                let kind = infer_identity_kind(id);
+                let status = req.status.unwrap_or_else(|| "available".to_string());
+                validate_status(&status)?;
+                validate_status_text(req.status_text.as_deref())?;
+                self.conn.execute(
+                    r#"
+                    INSERT INTO identities (
+                      id, kind, display_name, status, status_text,
+                      last_seen_at, created_at, updated_at, metadata_json
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, '{}')
+                    "#,
+                    params![
+                        id,
+                        kind,
+                        default_display_name(id),
+                        status,
+                        req.status_text,
+                        now
+                    ],
+                )?;
+            }
+            Err(err) => return Err(err),
+        }
+        self.identity_by_id(id)
+    }
+
+    fn touch_sender_identity(&self, sender: &SenderInfo) -> Result<()> {
+        validate_id(&sender.id, "sender id")?;
+        validate_identity_kind(&sender.kind)?;
+        validate_display_name(&sender.display_name)?;
+        let now = now();
+        self.conn.execute(
+            r#"
+            INSERT INTO identities (
+              id, kind, display_name, status, status_text,
+              last_seen_at, created_at, updated_at, metadata_json
+            )
+            VALUES (?1, ?2, ?3, 'available', NULL, ?4, ?4, ?4, '{}')
+            ON CONFLICT(id) DO UPDATE SET
+              kind = excluded.kind,
+              display_name = excluded.display_name,
+              last_seen_at = excluded.last_seen_at,
+              updated_at = excluded.updated_at
+            "#,
+            params![sender.id, sender.kind, sender.display_name, now],
+        )?;
+        Ok(())
+    }
+
+    fn identity_by_id(&self, id: &str) -> Result<Identity> {
+        validate_id(id, "identity id")?;
+        self.conn
+            .query_row(
+                r#"
+                SELECT
+                  id, kind, display_name, status, status_text,
+                  last_seen_at, created_at, updated_at, metadata_json
+                FROM identities
+                WHERE id = ?1
+                "#,
+                params![id],
+                identity_from_row,
+            )
+            .map_err(Into::into)
+    }
+
+    fn list_identities(&self) -> Result<Vec<Identity>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT
+              id, kind, display_name, status, status_text,
+              last_seen_at, created_at, updated_at, metadata_json
+            FROM identities
+            ORDER BY kind, display_name, id
+            "#,
+        )?;
+        let identities = stmt
+            .query_map([], identity_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(identities)
     }
 
     fn create_room(&self, id: &str, name: Option<&str>) -> Result<Room> {
@@ -826,6 +1724,227 @@ impl Store {
         Ok(rooms)
     }
 
+    fn bind_project(&self, req: BindProjectRequest) -> Result<ProjectBinding> {
+        validate_id(&req.room_id, "room id")?;
+        let repo_path = canonical_repo_path(FsPath::new(&req.repo_path))?;
+        let latch_bin = normalize_latch_bin(req.latch_bin.as_deref())?;
+        let created_by = req.created_by.unwrap_or_else(|| "human.mark".to_string());
+        validate_id(&created_by, "created by")?;
+        let updated_at = now();
+        self.create_room(&req.room_id, Some(&req.room_id))?;
+        self.conn.execute(
+            r#"
+            INSERT INTO project_bindings (
+              room_id, repo_path, latch_bin, created_by, created_at, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+            ON CONFLICT(room_id) DO UPDATE SET
+              repo_path = excluded.repo_path,
+              latch_bin = excluded.latch_bin,
+              created_by = excluded.created_by,
+              updated_at = excluded.updated_at
+            "#,
+            params![req.room_id, repo_path, latch_bin, created_by, updated_at],
+        )?;
+        self.project_by_room(&req.room_id)
+    }
+
+    fn list_projects(&self) -> Result<Vec<ProjectBinding>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT room_id, repo_path, latch_bin, created_by, created_at, updated_at
+            FROM project_bindings
+            ORDER BY room_id
+            "#,
+        )?;
+        let projects = stmt
+            .query_map([], project_binding_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(projects)
+    }
+
+    fn project_by_room(&self, room_id: &str) -> Result<ProjectBinding> {
+        validate_id(room_id, "room id")?;
+        self.conn
+            .query_row(
+                r#"
+                SELECT room_id, repo_path, latch_bin, created_by, created_at, updated_at
+                FROM project_bindings
+                WHERE room_id = ?1
+                "#,
+                params![room_id],
+                project_binding_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("project room `{room_id}` is not bound to a Latch repo"))
+    }
+
+    fn unbind_project(&self, room_id: &str) -> Result<ProjectBinding> {
+        let binding = self.project_by_room(room_id)?;
+        self.conn.execute(
+            "DELETE FROM project_bindings WHERE room_id = ?1",
+            params![room_id],
+        )?;
+        Ok(binding)
+    }
+
+    fn set_project_actor_mapping(
+        &self,
+        room_id: &str,
+        req: SetActorMappingRequest,
+    ) -> Result<LatchActorMapping> {
+        let binding = self.project_by_room(room_id)?;
+        validate_id(&req.switchboard_identity_id, "switchboard identity id")?;
+        validate_id(&req.latch_actor, "Latch actor")?;
+        let updated_at = now();
+        self.conn.execute(
+            r#"
+            INSERT INTO latch_actor_mappings (
+              switchboard_identity_id, repo_path, latch_actor, created_at, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?4)
+            ON CONFLICT(switchboard_identity_id, repo_path) DO UPDATE SET
+              latch_actor = excluded.latch_actor,
+              updated_at = excluded.updated_at
+            "#,
+            params![
+                req.switchboard_identity_id,
+                binding.repo_path,
+                req.latch_actor,
+                updated_at
+            ],
+        )?;
+        self.latch_actor_mapping_by_identity(&binding.repo_path, &req.switchboard_identity_id)?
+            .ok_or_else(|| anyhow!("failed to read stored actor mapping"))
+    }
+
+    fn latch_actor_mapping_by_identity(
+        &self,
+        repo_path: &str,
+        identity_id: &str,
+    ) -> Result<Option<LatchActorMapping>> {
+        self.conn
+            .query_row(
+                r#"
+                SELECT switchboard_identity_id, repo_path, latch_actor, created_at, updated_at
+                FROM latch_actor_mappings
+                WHERE repo_path = ?1 AND switchboard_identity_id = ?2
+                "#,
+                params![repo_path, identity_id],
+                latch_actor_mapping_from_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn list_project_actor_mappings(&self, room_id: &str) -> Result<Vec<LatchActorMapping>> {
+        let binding = self.project_by_room(room_id)?;
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT switchboard_identity_id, repo_path, latch_actor, created_at, updated_at
+            FROM latch_actor_mappings
+            WHERE repo_path = ?1
+            ORDER BY switchboard_identity_id
+            "#,
+        )?;
+        let mappings = stmt
+            .query_map(params![binding.repo_path], latch_actor_mapping_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(mappings)
+    }
+
+    fn resolve_latch_actor(
+        &self,
+        binding: &ProjectBinding,
+        identity_id: &str,
+        actor_override: Option<&str>,
+    ) -> Result<LatchActorResolution> {
+        validate_id(identity_id, "Switchboard identity id")?;
+        if let Some(actor) = actor_override {
+            validate_id(actor, "Latch actor")?;
+            return Ok(LatchActorResolution {
+                switchboard_identity_id: identity_id.to_string(),
+                latch_actor: actor.to_string(),
+                mapped: actor != identity_id,
+            });
+        }
+        if let Some(mapping) =
+            self.latch_actor_mapping_by_identity(&binding.repo_path, identity_id)?
+        {
+            return Ok(LatchActorResolution {
+                switchboard_identity_id: identity_id.to_string(),
+                latch_actor: mapping.latch_actor,
+                mapped: true,
+            });
+        }
+        Ok(LatchActorResolution {
+            switchboard_identity_id: identity_id.to_string(),
+            latch_actor: identity_id.to_string(),
+            mapped: false,
+        })
+    }
+
+    fn project_latch_context(
+        &self,
+        room_id: &str,
+        for_id: &str,
+        actor_override: Option<&str>,
+    ) -> Result<ProjectContextResponse> {
+        validate_id(for_id, "Switchboard identity id")?;
+        let project = self.project_by_room(room_id)?;
+        let actor = self.resolve_latch_actor(&project, for_id, actor_override)?;
+        let switchboard_identity = self.identity_by_id(for_id).ok();
+        let project_status = run_latch_json(
+            &project,
+            [
+                "--repo",
+                &project.repo_path,
+                "--actor",
+                &actor.latch_actor,
+                "--format",
+                "json",
+                "status",
+            ],
+        )?;
+        let personal_context = run_latch_json(
+            &project,
+            [
+                "--repo",
+                &project.repo_path,
+                "--actor",
+                &actor.latch_actor,
+                "--format",
+                "json",
+                "context",
+                "--for",
+                &actor.latch_actor,
+            ],
+        )?;
+        let mut warnings = Vec::new();
+        if !actor.mapped && actor_override.is_none() {
+            warnings.push(format!(
+                "no actor mapping for `{}`; using exact Latch actor `{}`",
+                actor.switchboard_identity_id, actor.latch_actor
+            ));
+        }
+        Ok(ProjectContextResponse {
+            ok: true,
+            project,
+            switchboard_identity,
+            actor,
+            fetched_at: now(),
+            project_context: project_status
+                .get("status")
+                .cloned()
+                .unwrap_or(project_status),
+            personal_context: personal_context
+                .get("context")
+                .cloned()
+                .unwrap_or(personal_context),
+            warnings,
+        })
+    }
+
     fn append_event(&self, req: CreateEventRequest) -> Result<SwitchEvent> {
         validate_id(&req.room_id, "room id")?;
         if let Some(thread_id) = &req.thread_id {
@@ -840,7 +1959,9 @@ impl Store {
             display_name: "agent.local".to_string(),
         });
         validate_id(&sender.id, "sender id")?;
-        validate_id(&sender.kind, "sender kind")?;
+        validate_identity_kind(&sender.kind)?;
+        validate_display_name(&sender.display_name)?;
+        self.touch_sender_identity(&sender)?;
         let target = req.target.unwrap_or(TargetInfo {
             kind: "room".to_string(),
             id: req.room_id.clone(),
@@ -884,6 +2005,12 @@ impl Store {
         )?;
         let seq = self.conn.last_insert_rowid();
         self.event_by_seq(seq)
+    }
+
+    fn event_by_id(&self, event_id: &str) -> Result<SwitchEvent> {
+        let seq = seq_from_event_id(event_id)?;
+        self.event_by_seq(seq)
+            .with_context(|| format!("Switchboard event `{event_id}` not found"))
     }
 
     fn event_by_seq(&self, seq: i64) -> Result<SwitchEvent> {
@@ -931,6 +2058,194 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    fn promote_latch_event(&self, req: PromoteLatchRequest) -> Result<PromoteLatchResponse> {
+        let source_event = self.event_by_id(&req.source_event_id)?;
+        let source_event_id = source_event.id.clone();
+        let room_id = req
+            .room_id
+            .clone()
+            .unwrap_or_else(|| source_event.room_id.clone());
+        validate_id(&room_id, "room id")?;
+        if source_event.room_id != room_id {
+            return Err(anyhow!(
+                "event `{}` belongs to room `{}`, not `{room_id}`",
+                source_event.id,
+                source_event.room_id
+            ));
+        }
+        let project = self.project_by_room(&room_id)?;
+        let latch_entity_type = req.as_type.entity_type().to_string();
+        let created_by = req.created_by.as_deref().unwrap_or("agent.local");
+        validate_id(created_by, "created by")?;
+
+        if let Some(existing) = self.latch_promotion_by_source(
+            &source_event_id,
+            &project.repo_path,
+            &latch_entity_type,
+        )? {
+            return Ok(PromoteLatchResponse {
+                ok: true,
+                duplicate: true,
+                project,
+                source_event,
+                promotion: existing,
+                latch_output: json!({
+                    "ok": true,
+                    "duplicate": true,
+                    "message": "promotion already exists"
+                }),
+                summary_event: None,
+                summary_error: None,
+            });
+        }
+
+        let actor = self.resolve_latch_actor(&project, created_by, req.latch_actor.as_deref())?;
+        let latch_output = run_latch_promotion(&project, &source_event, &req, &actor.latch_actor)?;
+        let latch_entity_id = extract_latch_entity_id(&latch_output, req.as_type)?;
+        let mut promotion = self.insert_latch_promotion(NewLatchPromotion {
+            source_event_id: &source_event_id,
+            source_seq: source_event.seq,
+            room_id: &room_id,
+            source_thread_id: source_event.thread_id.as_deref(),
+            repo_path: &project.repo_path,
+            latch_entity_type: &latch_entity_type,
+            latch_entity_id: &latch_entity_id,
+            created_by,
+            latch_actor: &actor.latch_actor,
+        })?;
+
+        let summary_result = self.append_event(build_promotion_summary_request(
+            &source_event,
+            &project,
+            &promotion,
+            req.as_type,
+            created_by,
+        ));
+        let (summary_event, summary_error) = match summary_result {
+            Ok(event) => {
+                promotion = self.update_latch_promotion_summary(
+                    &source_event_id,
+                    &project.repo_path,
+                    &latch_entity_type,
+                    &event.id,
+                )?;
+                (Some(event), None)
+            }
+            Err(err) => (None, Some(err.to_string())),
+        };
+
+        Ok(PromoteLatchResponse {
+            ok: true,
+            duplicate: false,
+            project,
+            source_event,
+            promotion,
+            latch_output,
+            summary_event,
+            summary_error,
+        })
+    }
+
+    fn insert_latch_promotion(&self, new: NewLatchPromotion<'_>) -> Result<LatchPromotion> {
+        let created_at = now();
+        self.conn.execute(
+            r#"
+            INSERT INTO latch_promotions (
+              source_event_id, source_seq, room_id, source_thread_id, repo_path,
+              latch_entity_type, latch_entity_id, summary_event_id,
+              created_by, latch_actor, created_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10)
+            "#,
+            params![
+                new.source_event_id,
+                new.source_seq,
+                new.room_id,
+                new.source_thread_id,
+                new.repo_path,
+                new.latch_entity_type,
+                new.latch_entity_id,
+                new.created_by,
+                new.latch_actor,
+                created_at
+            ],
+        )?;
+        self.latch_promotion_by_source(new.source_event_id, new.repo_path, new.latch_entity_type)?
+            .ok_or_else(|| anyhow!("failed to read stored Latch promotion"))
+    }
+
+    fn update_latch_promotion_summary(
+        &self,
+        source_event_id: &str,
+        repo_path: &str,
+        latch_entity_type: &str,
+        summary_event_id: &str,
+    ) -> Result<LatchPromotion> {
+        self.conn.execute(
+            r#"
+            UPDATE latch_promotions
+            SET summary_event_id = ?4
+            WHERE source_event_id = ?1 AND repo_path = ?2 AND latch_entity_type = ?3
+            "#,
+            params![
+                source_event_id,
+                repo_path,
+                latch_entity_type,
+                summary_event_id
+            ],
+        )?;
+        self.latch_promotion_by_source(source_event_id, repo_path, latch_entity_type)?
+            .ok_or_else(|| anyhow!("failed to read updated Latch promotion"))
+    }
+
+    fn latch_promotion_by_source(
+        &self,
+        source_event_id: &str,
+        repo_path: &str,
+        latch_entity_type: &str,
+    ) -> Result<Option<LatchPromotion>> {
+        validate_id(source_event_id, "source event id")?;
+        validate_id(latch_entity_type, "Latch entity type")?;
+        self.conn
+            .query_row(
+                r#"
+                SELECT source_event_id, source_seq, room_id, source_thread_id,
+                       repo_path, latch_entity_type, latch_entity_id,
+                       summary_event_id, created_by, latch_actor, created_at
+                FROM latch_promotions
+                WHERE source_event_id = ?1 AND repo_path = ?2 AND latch_entity_type = ?3
+                "#,
+                params![source_event_id, repo_path, latch_entity_type],
+                latch_promotion_from_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn list_latch_promotions(
+        &self,
+        room_id: Option<&str>,
+        source_event_id: Option<&str>,
+    ) -> Result<Vec<LatchPromotion>> {
+        validate_optional_id(room_id, "room id")?;
+        validate_optional_id(source_event_id, "source event id")?;
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT source_event_id, source_seq, room_id, source_thread_id,
+                   repo_path, latch_entity_type, latch_entity_id,
+                   summary_event_id, created_by, latch_actor, created_at
+            FROM latch_promotions
+            WHERE (?1 IS NULL OR room_id = ?1)
+              AND (?2 IS NULL OR source_event_id = ?2)
+            ORDER BY created_at DESC
+            "#,
+        )?;
+        let promotions = stmt
+            .query_map(params![room_id, source_event_id], latch_promotion_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(promotions)
+    }
+
     fn export_markdown(&self, room_id: Option<&str>, thread_id: Option<&str>) -> Result<String> {
         let events = self.list_events(room_id, thread_id, None, None, 0, 10_000)?;
         let title = thread_id
@@ -959,6 +2274,13 @@ fn is_sqlite_lock(err: &anyhow::Error) -> bool {
     })
 }
 
+fn is_sqlite_not_found(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<SqlError>(),
+        Some(SqlError::QueryReturnedNoRows)
+    )
+}
+
 fn sqlite_retry_delay(attempt: usize) -> Duration {
     Duration::from_millis(50 * (attempt as u64 + 1))
 }
@@ -968,6 +2290,60 @@ fn room_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Room> {
         id: row.get(0)?,
         name: row.get(1)?,
         created_at: row.get(2)?,
+    })
+}
+
+fn project_binding_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectBinding> {
+    let repo_path: String = row.get(1)?;
+    Ok(ProjectBinding {
+        room_id: row.get(0)?,
+        latch_workspace: latch_workspace_path(&repo_path),
+        repo_path,
+        latch_bin: row.get(2)?,
+        created_by: row.get(3)?,
+        created_at: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+fn latch_actor_mapping_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LatchActorMapping> {
+    Ok(LatchActorMapping {
+        switchboard_identity_id: row.get(0)?,
+        repo_path: row.get(1)?,
+        latch_actor: row.get(2)?,
+        created_at: row.get(3)?,
+        updated_at: row.get(4)?,
+    })
+}
+
+fn latch_promotion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LatchPromotion> {
+    Ok(LatchPromotion {
+        source_event_id: row.get(0)?,
+        source_seq: row.get(1)?,
+        room_id: row.get(2)?,
+        source_thread_id: row.get(3)?,
+        repo_path: row.get(4)?,
+        latch_entity_type: row.get(5)?,
+        latch_entity_id: row.get(6)?,
+        summary_event_id: row.get(7)?,
+        created_by: row.get(8)?,
+        latch_actor: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+fn identity_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Identity> {
+    let metadata_json: String = row.get(8)?;
+    Ok(Identity {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        display_name: row.get(2)?,
+        status: row.get(3)?,
+        status_text: row.get(4)?,
+        last_seen_at: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+        metadata: serde_json::from_str(&metadata_json).unwrap_or_else(|_| json!({})),
     })
 }
 
@@ -1014,6 +2390,19 @@ fn event_id(seq: i64) -> String {
     format!("evt_{seq:012}")
 }
 
+fn seq_from_event_id(event_id: &str) -> Result<i64> {
+    let raw = event_id.strip_prefix("evt_").unwrap_or(event_id);
+    let seq = raw
+        .parse::<i64>()
+        .with_context(|| format!("invalid Switchboard event id `{event_id}`"))?;
+    if seq < 1 {
+        return Err(anyhow!(
+            "Switchboard event id `{event_id}` must be positive"
+        ));
+    }
+    Ok(seq)
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -1057,10 +2446,434 @@ fn validate_optional_id(id: Option<&str>, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_identity_kind(kind: &str) -> Result<()> {
+    validate_id(kind, "identity kind")?;
+    if IDENTITY_KINDS.contains(&kind) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "unknown identity kind `{}`; expected one of {}",
+            kind,
+            IDENTITY_KINDS.join(", ")
+        ))
+    }
+}
+
+fn validate_display_name(display_name: &str) -> Result<()> {
+    if display_name.trim().is_empty() {
+        return Err(anyhow!("display name cannot be empty"));
+    }
+    if display_name.len() > 128 {
+        return Err(anyhow!("display name cannot be longer than 128 characters"));
+    }
+    Ok(())
+}
+
+fn validate_status(status: &str) -> Result<()> {
+    validate_id(status, "identity status")
+}
+
+fn validate_status_text(status_text: Option<&str>) -> Result<()> {
+    if let Some(status_text) = status_text {
+        if status_text.len() > 512 {
+            return Err(anyhow!("status text cannot be longer than 512 characters"));
+        }
+    }
+    Ok(())
+}
+
+fn infer_identity_kind(id: &str) -> &'static str {
+    if id.starts_with("human.") {
+        "human"
+    } else if id.starts_with("service.") {
+        "service"
+    } else if id.starts_with("system.") {
+        "system"
+    } else {
+        "agent"
+    }
+}
+
+fn default_display_name(id: &str) -> String {
+    let tail = id.rsplit(['.', ':', '/']).next().unwrap_or(id);
+    let mut chars = tail.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => id.to_string(),
+    }
+}
+
 fn clamp_limit(limit: i64) -> i64 {
     limit.clamp(1, 1000)
 }
 
+impl LatchPromotionKind {
+    fn entity_type(self) -> &'static str {
+        match self {
+            LatchPromotionKind::Task => "task",
+            LatchPromotionKind::Hazard
+            | LatchPromotionKind::Handoff
+            | LatchPromotionKind::Observation => "note",
+            LatchPromotionKind::Decision => "decision",
+            LatchPromotionKind::Contract => "contract",
+        }
+    }
+
+    fn output_key(self) -> &'static str {
+        match self {
+            LatchPromotionKind::Task => "task",
+            LatchPromotionKind::Hazard
+            | LatchPromotionKind::Handoff
+            | LatchPromotionKind::Observation => "note",
+            LatchPromotionKind::Decision => "decision",
+            LatchPromotionKind::Contract => "contract",
+        }
+    }
+
+    fn note_kind(self) -> Option<&'static str> {
+        match self {
+            LatchPromotionKind::Hazard => Some("hazard"),
+            LatchPromotionKind::Handoff => Some("handoff"),
+            LatchPromotionKind::Observation => Some("observation"),
+            _ => None,
+        }
+    }
+
+    fn summary_event_type(self) -> &'static str {
+        match self {
+            LatchPromotionKind::Task => "task",
+            LatchPromotionKind::Handoff => "handoff",
+            LatchPromotionKind::Contract => "artifact",
+            LatchPromotionKind::Hazard
+            | LatchPromotionKind::Observation
+            | LatchPromotionKind::Decision => "finding",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            LatchPromotionKind::Task => "task",
+            LatchPromotionKind::Hazard => "hazard",
+            LatchPromotionKind::Handoff => "handoff",
+            LatchPromotionKind::Observation => "observation",
+            LatchPromotionKind::Decision => "decision",
+            LatchPromotionKind::Contract => "contract",
+        }
+    }
+}
+
+fn canonical_repo_path(path: &FsPath) -> Result<String> {
+    let canonical = fs::canonicalize(path)
+        .with_context(|| format!("repo path `{}` does not exist", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(anyhow!("repo path `{}` is not a directory", path.display()));
+    }
+    Ok(canonical.display().to_string())
+}
+
+fn normalize_latch_bin(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().is_empty() {
+        return Err(anyhow!("latch binary path cannot be empty"));
+    }
+    let path = FsPath::new(raw);
+    if path.is_absolute() || raw.contains('/') {
+        let canonical = fs::canonicalize(path)
+            .with_context(|| format!("latch binary `{}` does not exist", path.display()))?;
+        if !canonical.is_file() {
+            return Err(anyhow!(
+                "latch binary `{}` is not a file",
+                canonical.display()
+            ));
+        }
+        return Ok(Some(canonical.display().to_string()));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+fn latch_workspace_path(repo_path: &str) -> String {
+    FsPath::new(repo_path)
+        .join(".agent-workspace")
+        .join("workspace.sqlite")
+        .display()
+        .to_string()
+}
+
+fn resolve_latch_bin(project: &ProjectBinding) -> PathBuf {
+    project
+        .latch_bin
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("SWITCHBOARD_LATCH_BIN")
+                .ok()
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("latch"))
+}
+
+fn run_latch_json<I, S>(project: &ProjectBinding, args: I) -> Result<Value>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let latch_bin = resolve_latch_bin(project);
+    let output = ProcessCommand::new(&latch_bin)
+        .args(args)
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to run latch binary `{}`; bind the project with --latch-bin or set SWITCHBOARD_LATCH_BIN",
+                latch_bin.display()
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(anyhow!("latch command failed: {detail}"));
+    }
+    let stdout = String::from_utf8(output.stdout).context("latch output was not valid UTF-8")?;
+    serde_json::from_str(&stdout).with_context(|| "latch output was not valid JSON")
+}
+
+fn run_latch_promotion(
+    project: &ProjectBinding,
+    source_event: &SwitchEvent,
+    req: &PromoteLatchRequest,
+    latch_actor: &str,
+) -> Result<Value> {
+    let source_text = event_text(source_event);
+    let title = promotion_title(req.title.as_deref(), &source_text, req.as_type);
+    let body = promotion_body(req.body.as_deref(), &source_text, source_event);
+    let mut args = vec![
+        "--repo".to_string(),
+        project.repo_path.clone(),
+        "--actor".to_string(),
+        latch_actor.to_string(),
+        "--format".to_string(),
+        "json".to_string(),
+    ];
+
+    match req.as_type {
+        LatchPromotionKind::Task => {
+            let target = req
+                .target_actor
+                .clone()
+                .or_else(|| {
+                    if source_event.target.kind == "agent" {
+                        Some(source_event.target.id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| anyhow!("task promotion requires --to <actor>"))?;
+            validate_id(&target, "task assignee")?;
+            args.extend([
+                "task".to_string(),
+                "add".to_string(),
+                "--to".to_string(),
+                target,
+                "--title".to_string(),
+                title,
+                "--body".to_string(),
+                body,
+            ]);
+            if let Some(priority) = &req.priority {
+                validate_id(priority, "task priority")?;
+                args.extend(["--priority".to_string(), priority.clone()]);
+            }
+        }
+        LatchPromotionKind::Hazard
+        | LatchPromotionKind::Handoff
+        | LatchPromotionKind::Observation => {
+            args.extend([
+                "note".to_string(),
+                "add".to_string(),
+                "--kind".to_string(),
+                req.as_type.note_kind().unwrap_or("observation").to_string(),
+                "--body".to_string(),
+                body,
+            ]);
+        }
+        LatchPromotionKind::Decision => {
+            args.extend([
+                "decision".to_string(),
+                "add".to_string(),
+                "--title".to_string(),
+                title,
+                "--body".to_string(),
+                body,
+                "--participant".to_string(),
+                latch_actor.to_string(),
+            ]);
+            if source_event.sender.id != latch_actor {
+                args.extend(["--participant".to_string(), source_event.sender.id.clone()]);
+            }
+            if source_event.target.kind == "agent"
+                && source_event.target.id != latch_actor
+                && source_event.target.id != source_event.sender.id
+            {
+                args.extend(["--participant".to_string(), source_event.target.id.clone()]);
+            }
+        }
+        LatchPromotionKind::Contract => {
+            let name = req
+                .contract_name
+                .clone()
+                .or_else(|| req.title.clone())
+                .ok_or_else(|| anyhow!("contract promotion requires --contract-name"))?;
+            let version = req
+                .contract_version
+                .clone()
+                .unwrap_or_else(|| "v1".to_string());
+            let format = req
+                .contract_format
+                .clone()
+                .unwrap_or_else(|| "text".to_string());
+            args.extend([
+                "contract".to_string(),
+                "set".to_string(),
+                name,
+                version,
+                "--body-format".to_string(),
+                format,
+                "--body".to_string(),
+                body,
+                "--owner".to_string(),
+                latch_actor.to_string(),
+            ]);
+            if let Some(target) = &req.target_actor {
+                validate_id(target, "contract consumer")?;
+                args.extend(["--consumer".to_string(), target.clone()]);
+            }
+        }
+    }
+
+    run_latch_json(project, args)
+}
+
+fn extract_latch_entity_id(value: &Value, kind: LatchPromotionKind) -> Result<String> {
+    value
+        .get(kind.output_key())
+        .and_then(|entity| entity.get("id"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| anyhow!("latch output did not include `{}` id", kind.output_key()))
+}
+
+fn build_promotion_summary_request(
+    source_event: &SwitchEvent,
+    project: &ProjectBinding,
+    promotion: &LatchPromotion,
+    kind: LatchPromotionKind,
+    created_by: &str,
+) -> CreateEventRequest {
+    let title = event_text(source_event);
+    let title = shorten_line(&title, 96);
+    let text = format!(
+        "Recorded Latch {} {} from {}: {}",
+        kind.label(),
+        promotion.latch_entity_id,
+        source_event.id,
+        title
+    );
+    CreateEventRequest {
+        room_id: source_event.room_id.clone(),
+        thread_id: source_event.thread_id.clone(),
+        event_type: Some(kind.summary_event_type().to_string()),
+        sender: Some(sender_for_identity(created_by)),
+        target: Some(TargetInfo {
+            kind: "room".to_string(),
+            id: source_event.room_id.clone(),
+        }),
+        body: Some(json!({
+            "text": text,
+            "source_event_id": source_event.id,
+            "latch_entity_type": promotion.latch_entity_type,
+            "latch_entity_id": promotion.latch_entity_id,
+        })),
+        meta: Some(json!({
+            "client": "switchboard-latch-adapter",
+            "latch_ref": {
+                "repo_path": project.repo_path,
+                "entity_type": promotion.latch_entity_type,
+                "entity_id": promotion.latch_entity_id,
+                "source": "latch"
+            },
+            "source_ref": {
+                "system": "switchboard",
+                "room_id": source_event.room_id,
+                "event_id": source_event.id,
+                "seq": source_event.seq
+            },
+            "promotion": {
+                "as": kind.label()
+            }
+        })),
+        text: None,
+    }
+}
+
+fn sender_for_identity(id: &str) -> SenderInfo {
+    SenderInfo {
+        id: id.to_string(),
+        kind: infer_identity_kind(id).to_string(),
+        display_name: default_display_name(id),
+    }
+}
+
+fn event_text(event: &SwitchEvent) -> String {
+    event
+        .body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .unwrap_or_else(|| serde_json::to_string(&event.body).unwrap_or_default())
+}
+
+fn promotion_title(explicit: Option<&str>, source_text: &str, kind: LatchPromotionKind) -> String {
+    let title = explicit
+        .map(ToString::to_string)
+        .unwrap_or_else(|| shorten_line(source_text, 96));
+    if title.trim().is_empty() {
+        format!("Switchboard {}", kind.label())
+    } else {
+        title
+    }
+}
+
+fn promotion_body(explicit: Option<&str>, source_text: &str, source_event: &SwitchEvent) -> String {
+    let mut body = explicit.unwrap_or(source_text).trim().to_string();
+    if body.is_empty() {
+        body = "(no event text)".to_string();
+    }
+    body.push_str(&format!(
+        "\n\nSource: Switchboard room `{}`, event `{}`, seq {}.",
+        source_event.room_id, source_event.id, source_event.seq
+    ));
+    if let Some(thread_id) = &source_event.thread_id {
+        body.push_str(&format!(" Thread `{thread_id}`."));
+    }
+    body
+}
+
+fn shorten_line(text: &str, max_chars: usize) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let mut shortened = line
+        .chars()
+        .take(max_chars.saturating_sub(3))
+        .collect::<String>();
+    shortened.push_str("...");
+    shortened
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cli_send(
     transport: TransportMode,
     server: &str,
@@ -1085,6 +2898,7 @@ fn cli_send(
     print_event(&event, pretty)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_event_request(
     room: String,
     text_parts: Vec<String>,
@@ -1137,6 +2951,7 @@ fn send_event_store(db_path: &FsPath, req: CreateEventRequest) -> Result<SwitchE
     store.append_event(req)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cli_listen(
     transport: TransportMode,
     server: &str,
@@ -1244,11 +3059,591 @@ fn cli_rooms(transport: TransportMode, server: &str, db_path: &FsPath, pretty: b
     }
 }
 
+fn cli_identity(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    command: IdentityCommand,
+) -> Result<()> {
+    match command {
+        IdentityCommand::List { pretty } => cli_identity_list(transport, server, db_path, pretty),
+        IdentityCommand::Register {
+            id,
+            kind,
+            display,
+            status,
+            text,
+            pretty,
+        } => cli_identity_register(
+            transport, server, db_path, id, kind, display, status, text, pretty,
+        ),
+        IdentityCommand::Show { id, pretty } => {
+            cli_identity_show(transport, server, db_path, id, pretty)
+        }
+        IdentityCommand::Status {
+            id,
+            status,
+            text,
+            pretty,
+        } => cli_identity_status(transport, server, db_path, id, status, text, pretty),
+        IdentityCommand::Seen {
+            id,
+            status,
+            text,
+            pretty,
+        } => cli_identity_seen(transport, server, db_path, id, status, text, pretty),
+    }
+}
+
+fn cli_identity_list(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => {
+            cli_get_json(&format!("{}/identities", trim_server(server)), pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.list_identities()?, pretty)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cli_identity_register(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    id: String,
+    kind: String,
+    display: Option<String>,
+    status: String,
+    text: Option<String>,
+    pretty: bool,
+) -> Result<()> {
+    let req = CreateIdentityRequest {
+        id,
+        kind: Some(kind),
+        display_name: display,
+        status: Some(status),
+        status_text: text,
+        metadata: Some(json!({ "client": "switchboard-cli" })),
+    };
+    match transport {
+        TransportMode::Server => {
+            let identity: Identity = reqwest::blocking::Client::new()
+                .post(format!("{}/identities", trim_server(server)))
+                .json(&req)
+                .send()?
+                .error_for_status()?
+                .json()?;
+            print_json(&identity, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.register_identity(req)?, pretty)
+        }
+    }
+}
+
+fn cli_identity_show(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    id: String,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => cli_get_json(
+            &format!("{}/identities/{}", trim_server(server), url_encode(&id)),
+            pretty,
+        ),
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.identity_by_id(&id)?, pretty)
+        }
+    }
+}
+
+fn cli_identity_status(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    id: String,
+    status: String,
+    text: Option<String>,
+    pretty: bool,
+) -> Result<()> {
+    let req = UpdateIdentityRequest {
+        kind: None,
+        display_name: None,
+        status: Some(status),
+        status_text: text,
+        metadata: None,
+    };
+    match transport {
+        TransportMode::Server => {
+            let identity: Identity = reqwest::blocking::Client::new()
+                .patch(format!(
+                    "{}/identities/{}",
+                    trim_server(server),
+                    url_encode(&id)
+                ))
+                .json(&req)
+                .send()?
+                .error_for_status()?
+                .json()?;
+            print_json(&identity, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.update_identity(&id, req)?, pretty)
+        }
+    }
+}
+
+fn cli_identity_seen(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    id: String,
+    status: Option<String>,
+    text: Option<String>,
+    pretty: bool,
+) -> Result<()> {
+    let req = SeenIdentityRequest {
+        status,
+        status_text: text,
+    };
+    match transport {
+        TransportMode::Server => {
+            let identity: Identity = reqwest::blocking::Client::new()
+                .post(format!(
+                    "{}/identities/{}/seen",
+                    trim_server(server),
+                    url_encode(&id)
+                ))
+                .json(&req)
+                .send()?
+                .error_for_status()?
+                .json()?;
+            print_json(&identity, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.mark_identity_seen(&id, req)?, pretty)
+        }
+    }
+}
+
+fn cli_project(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    command: ProjectCommand,
+) -> Result<()> {
+    match command {
+        ProjectCommand::Bind {
+            room,
+            repo,
+            created_by,
+            latch_bin,
+            pretty,
+        } => cli_project_bind(
+            transport,
+            server,
+            db_path,
+            BindProjectRequest {
+                room_id: room,
+                repo_path: repo.display().to_string(),
+                latch_bin: latch_bin.map(|path| path.display().to_string()),
+                created_by: Some(created_by),
+            },
+            pretty,
+        ),
+        ProjectCommand::List { pretty } => cli_project_list(transport, server, db_path, pretty),
+        ProjectCommand::Show { room, pretty } => {
+            cli_project_show(transport, server, db_path, room, pretty)
+        }
+        ProjectCommand::Unbind { room, pretty } => {
+            cli_project_unbind(transport, server, db_path, room, pretty)
+        }
+        ProjectCommand::Context {
+            room,
+            for_id,
+            actor,
+            pretty,
+        } => cli_project_context(transport, server, db_path, room, for_id, actor, pretty),
+        ProjectCommand::ActorMap {
+            room,
+            identity,
+            actor,
+            pretty,
+        } => cli_project_actor_map(transport, server, db_path, room, identity, actor, pretty),
+        ProjectCommand::ActorList { room, pretty } => {
+            cli_project_actor_list(transport, server, db_path, room, pretty)
+        }
+    }
+}
+
+fn cli_project_bind(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    req: BindProjectRequest,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => {
+            let project: ProjectBinding = reqwest::blocking::Client::new()
+                .post(format!("{}/projects", trim_server(server)))
+                .json(&req)
+                .send()?
+                .error_for_status()?
+                .json()?;
+            print_json(&project, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.bind_project(req)?, pretty)
+        }
+    }
+}
+
+fn cli_project_list(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => cli_get_json(&format!("{}/projects", trim_server(server)), pretty),
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.list_projects()?, pretty)
+        }
+    }
+}
+
+fn cli_project_show(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    room: String,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => cli_get_json(
+            &format!("{}/projects/{}", trim_server(server), url_encode(&room)),
+            pretty,
+        ),
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.project_by_room(&room)?, pretty)
+        }
+    }
+}
+
+fn cli_project_unbind(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    room: String,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => {
+            let project: ProjectBinding = reqwest::blocking::Client::new()
+                .delete(format!(
+                    "{}/projects/{}",
+                    trim_server(server),
+                    url_encode(&room)
+                ))
+                .send()?
+                .error_for_status()?
+                .json()?;
+            print_json(&project, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.unbind_project(&room)?, pretty)
+        }
+    }
+}
+
+fn cli_project_context(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    room: String,
+    for_id: String,
+    actor: Option<String>,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => {
+            let mut url = format!(
+                "{}/projects/{}/latch-context?for={}",
+                trim_server(server),
+                url_encode(&room),
+                url_encode(&for_id)
+            );
+            if let Some(actor) = actor {
+                url.push_str("&actor=");
+                url.push_str(&url_encode(&actor));
+            }
+            cli_get_json(&url, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(
+                &store.project_latch_context(&room, &for_id, actor.as_deref())?,
+                pretty,
+            )
+        }
+    }
+}
+
+fn cli_project_actor_map(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    room: String,
+    identity: String,
+    actor: String,
+    pretty: bool,
+) -> Result<()> {
+    let req = SetActorMappingRequest {
+        switchboard_identity_id: identity,
+        latch_actor: actor,
+    };
+    match transport {
+        TransportMode::Server => {
+            let mapping: LatchActorMapping = reqwest::blocking::Client::new()
+                .post(format!(
+                    "{}/projects/{}/actor-mappings",
+                    trim_server(server),
+                    url_encode(&room)
+                ))
+                .json(&req)
+                .send()?
+                .error_for_status()?
+                .json()?;
+            print_json(&mapping, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.set_project_actor_mapping(&room, req)?, pretty)
+        }
+    }
+}
+
+fn cli_project_actor_list(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    room: String,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => cli_get_json(
+            &format!(
+                "{}/projects/{}/actor-mappings",
+                trim_server(server),
+                url_encode(&room)
+            ),
+            pretty,
+        ),
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.list_project_actor_mappings(&room)?, pretty)
+        }
+    }
+}
+
+fn cli_latch(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    command: LatchCommand,
+) -> Result<()> {
+    match command {
+        LatchCommand::Promote {
+            source_event_id,
+            room,
+            as_type,
+            created_by,
+            actor,
+            target_actor,
+            title,
+            body,
+            priority,
+            contract_name,
+            contract_version,
+            contract_format,
+            pretty,
+        } => cli_latch_promote(
+            transport,
+            server,
+            db_path,
+            PromoteLatchRequest {
+                source_event_id,
+                room_id: room,
+                as_type,
+                created_by: Some(created_by),
+                latch_actor: actor,
+                target_actor,
+                title,
+                body,
+                priority,
+                contract_name,
+                contract_version,
+                contract_format: Some(contract_format),
+            },
+            pretty,
+        ),
+        LatchCommand::Promotions {
+            room,
+            source_event_id,
+            pretty,
+        } => cli_latch_promotions(transport, server, db_path, room, source_event_id, pretty),
+    }
+}
+
+fn cli_latch_promote(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    req: PromoteLatchRequest,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => {
+            let response: PromoteLatchResponse = reqwest::blocking::Client::new()
+                .post(format!("{}/latch/promotions", trim_server(server)))
+                .json(&req)
+                .send()?
+                .error_for_status()?
+                .json()?;
+            print_json(&response, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(&store.promote_latch_event(req)?, pretty)
+        }
+    }
+}
+
+fn cli_latch_promotions(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    room: Option<String>,
+    source_event_id: Option<String>,
+    pretty: bool,
+) -> Result<()> {
+    match transport {
+        TransportMode::Server => {
+            let mut url = format!("{}/latch/promotions?", trim_server(server));
+            if let Some(room) = room {
+                url.push_str("room_id=");
+                url.push_str(&url_encode(&room));
+                url.push('&');
+            }
+            if let Some(source_event_id) = source_event_id {
+                url.push_str("source_event_id=");
+                url.push_str(&url_encode(&source_event_id));
+            }
+            cli_get_json(&url, pretty)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            print_json(
+                &store.list_latch_promotions(room.as_deref(), source_event_id.as_deref())?,
+                pretty,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cli_prep(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    project: String,
+    for_id: String,
+    actor: Option<String>,
+    limit: i64,
+    pretty: bool,
+) -> Result<()> {
+    let limit = clamp_limit(limit);
+    match transport {
+        TransportMode::Server => {
+            let mut context_url = format!(
+                "{}/projects/{}/latch-context?for={}",
+                trim_server(server),
+                url_encode(&project),
+                url_encode(&for_id)
+            );
+            if let Some(actor) = actor {
+                context_url.push_str("&actor=");
+                context_url.push_str(&url_encode(&actor));
+            }
+            let context: ProjectContextResponse = reqwest::blocking::get(context_url)?
+                .error_for_status()?
+                .json()?;
+            let events_url = format!(
+                "{}/events?room_id={}&limit={}",
+                trim_server(server),
+                url_encode(&project),
+                limit
+            );
+            let events: Vec<SwitchEvent> = reqwest::blocking::get(events_url)?
+                .error_for_status()?
+                .json()?;
+            print_json(
+                &PrepResponse {
+                    ok: true,
+                    project: context.project,
+                    actor: context.actor,
+                    events,
+                    project_context: context.project_context,
+                    personal_context: context.personal_context,
+                    warnings: context.warnings,
+                },
+                pretty,
+            )
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            let context = store.project_latch_context(&project, &for_id, actor.as_deref())?;
+            let events = store.list_events(Some(&project), None, None, None, 0, limit)?;
+            print_json(
+                &PrepResponse {
+                    ok: true,
+                    project: context.project,
+                    actor: context.actor,
+                    events,
+                    project_context: context.project_context,
+                    personal_context: context.personal_context,
+                    warnings: context.warnings,
+                },
+                pretty,
+            )
+        }
+    }
+}
+
 fn cli_get_json(url: &str, pretty: bool) -> Result<()> {
     let value: Value = reqwest::blocking::get(url)?.error_for_status()?.json()?;
     print_json_value(&value, pretty)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cli_events(
     transport: TransportMode,
     server: &str,
@@ -1491,10 +3886,58 @@ fn url_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn temp_db(name: &str) -> PathBuf {
         let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
         std::env::temp_dir().join(format!("switchboard-{name}-{stamp}.sqlite"))
+    }
+
+    fn temp_repo(name: &str) -> Result<PathBuf> {
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let path = std::env::temp_dir().join(format!("switchboard-{name}-{stamp}"));
+        fs::create_dir_all(&path)?;
+        Ok(path)
+    }
+
+    #[cfg(unix)]
+    fn fake_latch_bin(name: &str) -> Result<PathBuf> {
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let path = std::env::temp_dir().join(format!("switchboard-fake-latch-{name}-{stamp}.sh"));
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+case "$*" in
+  *" status"*)
+    printf '%s\n' '{"ok":true,"status":{"actor":null,"active_claims":[{"id":"claim01","owner":"agent.nix","path":"src/main.rs","scope":"file","intent":"review","expires_at":"2099-01-01T00:00:00Z"}],"tasks":[{"id":"task-project","title":"Project-wide task","assigned_to":"agent.helix","status":"open"}],"recent_decisions":[],"contracts":[],"hazards":[]}}'
+    ;;
+  *"context --for"*)
+    printf '%s\n' '{"ok":true,"context":{"actor":"agent.bjarn","repo":"fake","active_claims":[],"assigned_tasks":[{"id":"task01","title":"Review project panel","assigned_to":"agent.bjarn","status":"open"}],"recent_decisions":[],"contracts":[],"hazards":[]}}'
+    ;;
+  *"task add"*)
+    printf '%s\n' '{"ok":true,"task":{"id":"task01","title":"Review project panel","assigned_to":"agent.helix","status":"open"}}'
+    ;;
+  *"note add"*)
+    printf '%s\n' '{"ok":true,"note":{"id":"note01","kind":"hazard"}}'
+    ;;
+  *"decision add"*)
+    printf '%s\n' '{"ok":true,"decision":{"id":"decision01","title":"Keep adapter standalone","status":"active"}}'
+    ;;
+  *"contract set"*)
+    printf '%s\n' '{"ok":true,"contract":{"id":"contract01","name":"ui-context","version":"v1","status":"active"}}'
+    ;;
+  *)
+    printf '%s\n' '{"ok":false,"error":"unexpected fake latch args"}'
+    exit 1
+    ;;
+esac
+"#,
+        )?;
+        let mut perms = fs::metadata(&path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms)?;
+        Ok(path)
     }
 
     fn agent(id: &str, display_name: &str) -> SenderInfo {
@@ -1530,6 +3973,239 @@ mod tests {
             meta: Some(json!({ "test": true })),
             text: None,
         }
+    }
+
+    fn identity_req(id: &str, kind: &str, display_name: &str) -> CreateIdentityRequest {
+        CreateIdentityRequest {
+            id: id.to_string(),
+            kind: Some(kind.to_string()),
+            display_name: Some(display_name.to_string()),
+            status: Some("available".to_string()),
+            status_text: None,
+            metadata: Some(json!({ "test": true })),
+        }
+    }
+
+    #[test]
+    fn identity_registry_registers_updates_and_marks_seen() -> Result<()> {
+        let path = temp_db("identity-registry");
+        let store = Store::open(&path)?;
+
+        let created = store.register_identity(identity_req("agent.foo", "agent", "Foo"))?;
+        assert_eq!(created.id, "agent.foo");
+        assert_eq!(created.kind, "agent");
+        assert_eq!(created.display_name, "Foo");
+        assert_eq!(created.status, "available");
+        assert!(created.last_seen_at.is_none());
+
+        let updated = store.update_identity(
+            "agent.foo",
+            UpdateIdentityRequest {
+                kind: None,
+                display_name: Some("Foo Prime".to_string()),
+                status: Some("busy".to_string()),
+                status_text: Some("reviewing switchboard".to_string()),
+                metadata: None,
+            },
+        )?;
+        assert_eq!(updated.display_name, "Foo Prime");
+        assert_eq!(updated.status, "busy");
+        assert_eq!(
+            updated.status_text.as_deref(),
+            Some("reviewing switchboard")
+        );
+
+        let seen = store.mark_identity_seen(
+            "agent.foo",
+            SeenIdentityRequest {
+                status: Some("available".to_string()),
+                status_text: None,
+            },
+        )?;
+        assert_eq!(seen.status, "available");
+        assert!(seen.last_seen_at.is_some());
+
+        let listed = store.list_identities()?;
+        assert!(listed.iter().any(|identity| identity.id == "agent.foo"));
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn append_event_discovers_sender_identity() -> Result<()> {
+        let path = temp_db("identity-from-event");
+        let store = Store::open(&path)?;
+
+        store.append_event(event_req(
+            "ops",
+            "identity-discovery",
+            "finding",
+            agent("agent.outside", "Outside Agent"),
+            TargetInfo {
+                kind: "room".to_string(),
+                id: "ops".to_string(),
+            },
+            "Joining through the generic event surface.",
+        ))?;
+
+        let identity = store.identity_by_id("agent.outside")?;
+        assert_eq!(identity.kind, "agent");
+        assert_eq!(identity.display_name, "Outside Agent");
+        assert!(identity.last_seen_at.is_some());
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn project_binding_records_repo_and_actor_mapping() -> Result<()> {
+        let path = temp_db("project-binding");
+        let repo = temp_repo("project-binding-repo")?;
+        let store = Store::open(&path)?;
+
+        let project = store.bind_project(BindProjectRequest {
+            room_id: "project.latch".to_string(),
+            repo_path: repo.display().to_string(),
+            latch_bin: Some("latch".to_string()),
+            created_by: Some("human.mark".to_string()),
+        })?;
+
+        assert_eq!(project.room_id, "project.latch");
+        assert_eq!(
+            project.repo_path,
+            fs::canonicalize(&repo)?.display().to_string()
+        );
+        assert!(project
+            .latch_workspace
+            .ends_with(".agent-workspace/workspace.sqlite"));
+        assert_eq!(store.list_projects()?.len(), 1);
+
+        let mapping = store.set_project_actor_mapping(
+            "project.latch",
+            SetActorMappingRequest {
+                switchboard_identity_id: "agent.bjarn".to_string(),
+                latch_actor: "bjarn".to_string(),
+            },
+        )?;
+        assert_eq!(mapping.switchboard_identity_id, "agent.bjarn");
+        let mapped = store.resolve_latch_actor(&project, "agent.bjarn", None)?;
+        assert_eq!(mapped.latch_actor, "bjarn");
+        assert!(mapped.mapped);
+        let override_actor =
+            store.resolve_latch_actor(&project, "agent.bjarn", Some("agent.bjarn"))?;
+        assert_eq!(override_actor.latch_actor, "agent.bjarn");
+        assert!(!override_actor.mapped);
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir_all(repo);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_context_uses_latch_public_cli() -> Result<()> {
+        let path = temp_db("project-context");
+        let repo = temp_repo("project-context-repo")?;
+        let latch_bin = fake_latch_bin("context")?;
+        let store = Store::open(&path)?;
+        store.bind_project(BindProjectRequest {
+            room_id: "project.latch".to_string(),
+            repo_path: repo.display().to_string(),
+            latch_bin: Some(latch_bin.display().to_string()),
+            created_by: Some("human.mark".to_string()),
+        })?;
+
+        let context = store.project_latch_context("project.latch", "agent.bjarn", None)?;
+
+        assert!(context.ok);
+        assert_eq!(context.actor.latch_actor, "agent.bjarn");
+        assert_eq!(
+            context.project_context["active_claims"][0]["path"],
+            "src/main.rs"
+        );
+        assert_eq!(
+            context.personal_context["assigned_tasks"][0]["title"],
+            "Review project panel"
+        );
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(latch_bin);
+        let _ = fs::remove_dir_all(repo);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn latch_promotion_to_task_is_idempotent_and_summarized() -> Result<()> {
+        let path = temp_db("latch-promotion");
+        let repo = temp_repo("latch-promotion-repo")?;
+        let latch_bin = fake_latch_bin("promotion")?;
+        let store = Store::open(&path)?;
+        store.bind_project(BindProjectRequest {
+            room_id: "project.latch".to_string(),
+            repo_path: repo.display().to_string(),
+            latch_bin: Some(latch_bin.display().to_string()),
+            created_by: Some("human.mark".to_string()),
+        })?;
+        let source = store.append_event(event_req(
+            "project.latch",
+            "thread-one",
+            "finding",
+            agent("agent.bjarn", "Bjarn"),
+            agent_target("agent.helix"),
+            "Please review the Latch panel.",
+        ))?;
+
+        let first = store.promote_latch_event(PromoteLatchRequest {
+            source_event_id: source.id.clone(),
+            room_id: None,
+            as_type: LatchPromotionKind::Task,
+            created_by: Some("agent.bjarn".to_string()),
+            latch_actor: None,
+            target_actor: None,
+            title: Some("Review Latch panel".to_string()),
+            body: None,
+            priority: Some("high".to_string()),
+            contract_name: None,
+            contract_version: None,
+            contract_format: None,
+        })?;
+        assert!(!first.duplicate);
+        assert_eq!(first.promotion.latch_entity_id, "task01");
+        assert!(first.summary_event.is_some());
+        assert_eq!(
+            first.promotion.summary_event_id.as_deref(),
+            Some("evt_000000000002")
+        );
+
+        let second = store.promote_latch_event(PromoteLatchRequest {
+            source_event_id: source.id.clone(),
+            room_id: None,
+            as_type: LatchPromotionKind::Task,
+            created_by: Some("agent.bjarn".to_string()),
+            latch_actor: None,
+            target_actor: None,
+            title: Some("Review Latch panel again".to_string()),
+            body: None,
+            priority: None,
+            contract_name: None,
+            contract_version: None,
+            contract_format: None,
+        })?;
+        assert!(second.duplicate);
+        assert!(second.summary_event.is_none());
+        assert_eq!(store.list_latch_promotions(None, None)?.len(), 1);
+
+        let events =
+            store.list_events(Some("project.latch"), Some("thread-one"), None, None, 0, 10)?;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].meta["latch_ref"]["entity_id"], "task01");
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(latch_bin);
+        let _ = fs::remove_dir_all(repo);
+        Ok(())
     }
 
     #[test]
