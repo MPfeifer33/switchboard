@@ -16,6 +16,7 @@ use rusqlite::{params, Connection, Error as SqlError, ErrorCode, OptionalExtensi
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     fs,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
@@ -182,6 +183,11 @@ enum Command {
     Latch {
         #[command(subcommand)]
         command: LatchCommand,
+    },
+    #[command(about = "Export and summarize project collaboration history")]
+    History {
+        #[command(subcommand)]
+        command: HistoryCommand,
     },
     #[command(about = "Gather recent room events and Latch context before work")]
     Prep {
@@ -419,6 +425,64 @@ enum LatchCommand {
         /// Optional source event id filter.
         #[arg(long)]
         source_event_id: Option<String>,
+
+        /// Pretty-print JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum HistoryCommand {
+    #[command(
+        about = "Export a project run packet with events, promotions, mappings, and Latch context"
+    )]
+    Export {
+        /// Bound project room id.
+        #[arg(long)]
+        project: String,
+
+        /// Optional thread id to narrow the packet to one run.
+        #[arg(long)]
+        thread: Option<String>,
+
+        /// Switchboard identity to fetch personal Latch context for.
+        #[arg(long = "for", default_value = "agent.local")]
+        for_id: String,
+
+        /// Optional explicit Latch actor override.
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Maximum Switchboard events to include.
+        #[arg(long, default_value_t = 500)]
+        limit: i64,
+
+        /// Export format: json or md.
+        #[arg(long, default_value = "json")]
+        format: String,
+    },
+    #[command(about = "Summarize a project run packet without full event bodies")]
+    Summarize {
+        /// Bound project room id.
+        #[arg(long)]
+        project: String,
+
+        /// Optional thread id to narrow the summary to one run.
+        #[arg(long)]
+        thread: Option<String>,
+
+        /// Switchboard identity to fetch personal Latch context for.
+        #[arg(long = "for", default_value = "agent.local")]
+        for_id: String,
+
+        /// Optional explicit Latch actor override.
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Maximum Switchboard events to summarize.
+        #[arg(long, default_value_t = 500)]
+        limit: i64,
 
         /// Pretty-print JSON.
         #[arg(long)]
@@ -744,6 +808,77 @@ struct PrepResponse {
     warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectHistoryPacket {
+    ok: bool,
+    schema_version: String,
+    fetched_at: String,
+    project: ProjectBinding,
+    switchboard_identity: Option<Identity>,
+    actor: LatchActorResolution,
+    thread_id: Option<String>,
+    event_limit: i64,
+    actor_mappings: Vec<LatchActorMapping>,
+    summary: ProjectHistorySummary,
+    events: Vec<SwitchEvent>,
+    promotions: Vec<LatchPromotion>,
+    project_context: Value,
+    personal_context: Value,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectHistorySummary {
+    room_id: String,
+    repo_path: String,
+    thread_id: Option<String>,
+    event_count: usize,
+    promotion_count: usize,
+    first_seq: Option<i64>,
+    last_seq: Option<i64>,
+    first_event_at: Option<String>,
+    last_event_at: Option<String>,
+    events_by_type: BTreeMap<String, usize>,
+    promotions_by_type: BTreeMap<String, usize>,
+    participants: Vec<ProjectParticipantSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectParticipantSummary {
+    identity_id: String,
+    kind: String,
+    display_name: String,
+    sent: usize,
+    targeted: usize,
+    first_seq: Option<i64>,
+    last_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectHistorySummaryPacket {
+    ok: bool,
+    schema_version: String,
+    fetched_at: String,
+    project: ProjectBinding,
+    actor: LatchActorResolution,
+    thread_id: Option<String>,
+    event_limit: i64,
+    actor_mappings: Vec<LatchActorMapping>,
+    summary: ProjectHistorySummary,
+    promotions: Vec<LatchPromotion>,
+    warnings: Vec<String>,
+}
+
+#[derive(Default)]
+struct ParticipantAccumulator {
+    kind: String,
+    display_name: String,
+    sent: usize,
+    targeted: usize,
+    first_seq: Option<i64>,
+    last_seq: Option<i64>,
+}
+
 #[derive(Debug, Deserialize)]
 struct EventsQuery {
     room_id: Option<String>,
@@ -768,6 +903,15 @@ struct ProjectContextQuery {
     #[serde(rename = "for")]
     for_id: Option<String>,
     actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProjectHistoryQuery {
+    thread_id: Option<String>,
+    #[serde(rename = "for")]
+    for_id: Option<String>,
+    actor: Option<String>,
+    limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -859,6 +1003,9 @@ fn main() -> Result<()> {
             cli_project(args.transport, &args.server, &args.db, command)
         }
         Command::Latch { command } => cli_latch(args.transport, &args.server, &args.db, command),
+        Command::History { command } => {
+            cli_history(args.transport, &args.server, &args.db, command)
+        }
         Command::Prep {
             project,
             for_id,
@@ -952,6 +1099,7 @@ async fn serve(bind: String, db_path: PathBuf, lan: bool) -> Result<()> {
             "/projects/{room_id}/latch-context",
             get(get_project_latch_context),
         )
+        .route("/projects/{room_id}/history", get(get_project_history))
         .route(
             "/latch/promotions",
             get(list_latch_promotions).post(promote_latch),
@@ -1113,6 +1261,26 @@ async fn get_project_latch_context(
     let for_id = q.for_id.unwrap_or_else(|| "agent.local".to_string());
     with_store(&state, |store| {
         store.project_latch_context(&room_id, &for_id, q.actor.as_deref())
+    })
+    .map(Json)
+    .into_response()
+}
+
+async fn get_project_history(
+    State(state): State<AppState>,
+    Path(room_id): Path<String>,
+    Query(q): Query<ProjectHistoryQuery>,
+) -> Response {
+    let for_id = q.for_id.unwrap_or_else(|| "agent.local".to_string());
+    let limit = history_limit(q.limit.unwrap_or(500));
+    with_store(&state, |store| {
+        store.project_history(
+            &room_id,
+            q.thread_id.as_deref(),
+            &for_id,
+            q.actor.as_deref(),
+            limit,
+        )
     })
     .map(Json)
     .into_response()
@@ -1982,6 +2150,53 @@ impl Store {
         })
     }
 
+    fn project_history(
+        &self,
+        room_id: &str,
+        thread_id: Option<&str>,
+        for_id: &str,
+        actor_override: Option<&str>,
+        limit: i64,
+    ) -> Result<ProjectHistoryPacket> {
+        let limit = history_limit(limit);
+        let context = self.project_latch_context(room_id, for_id, actor_override)?;
+        let actor_mappings = self.list_project_actor_mappings(room_id)?;
+        let events = self.list_events(Some(room_id), thread_id, None, None, 0, limit)?;
+        let promotions = self
+            .list_latch_promotions(Some(room_id), None)?
+            .into_iter()
+            .filter(|promotion| {
+                thread_id.is_none_or(|thread_id| {
+                    promotion.source_thread_id.as_deref() == Some(thread_id)
+                })
+            })
+            .collect::<Vec<_>>();
+        let summary = summarize_project_history(
+            &context.project,
+            thread_id.map(ToString::to_string),
+            &events,
+            &promotions,
+        );
+
+        Ok(ProjectHistoryPacket {
+            ok: true,
+            schema_version: "switchboard.project_history.v1".to_string(),
+            fetched_at: now(),
+            project: context.project,
+            switchboard_identity: context.switchboard_identity,
+            actor: context.actor,
+            thread_id: thread_id.map(ToString::to_string),
+            event_limit: limit,
+            actor_mappings,
+            summary,
+            events,
+            promotions,
+            project_context: context.project_context,
+            personal_context: context.personal_context,
+            warnings: context.warnings,
+        })
+    }
+
     fn resolve_promotion_target_actor(
         &self,
         binding: &ProjectBinding,
@@ -2596,6 +2811,217 @@ fn default_display_name(id: &str) -> String {
 
 fn clamp_limit(limit: i64) -> i64 {
     limit.clamp(1, 1000)
+}
+
+fn history_limit(limit: i64) -> i64 {
+    limit.clamp(1, 10_000)
+}
+
+fn summarize_project_history(
+    project: &ProjectBinding,
+    thread_id: Option<String>,
+    events: &[SwitchEvent],
+    promotions: &[LatchPromotion],
+) -> ProjectHistorySummary {
+    let mut events_by_type = BTreeMap::new();
+    let mut promotions_by_type = BTreeMap::new();
+    let mut participants: BTreeMap<String, ParticipantAccumulator> = BTreeMap::new();
+
+    for event in events {
+        *events_by_type.entry(event.event_type.clone()).or_insert(0) += 1;
+        record_participant(
+            &mut participants,
+            &event.sender.id,
+            &event.sender.kind,
+            &event.sender.display_name,
+            event.seq,
+            true,
+        );
+        if matches!(event.target.kind.as_str(), "agent" | "human" | "service") {
+            record_participant(
+                &mut participants,
+                &event.target.id,
+                &event.target.kind,
+                &default_display_name(&event.target.id),
+                event.seq,
+                false,
+            );
+        }
+    }
+
+    for promotion in promotions {
+        *promotions_by_type
+            .entry(promotion.latch_entity_type.clone())
+            .or_insert(0) += 1;
+    }
+
+    let participants = participants
+        .into_iter()
+        .map(|(identity_id, participant)| ProjectParticipantSummary {
+            identity_id,
+            kind: participant.kind,
+            display_name: participant.display_name,
+            sent: participant.sent,
+            targeted: participant.targeted,
+            first_seq: participant.first_seq,
+            last_seq: participant.last_seq,
+        })
+        .collect();
+
+    ProjectHistorySummary {
+        room_id: project.room_id.clone(),
+        repo_path: project.repo_path.clone(),
+        thread_id,
+        event_count: events.len(),
+        promotion_count: promotions.len(),
+        first_seq: events.first().map(|event| event.seq),
+        last_seq: events.last().map(|event| event.seq),
+        first_event_at: events.first().map(|event| event.created_at.clone()),
+        last_event_at: events.last().map(|event| event.created_at.clone()),
+        events_by_type,
+        promotions_by_type,
+        participants,
+    }
+}
+
+fn record_participant(
+    participants: &mut BTreeMap<String, ParticipantAccumulator>,
+    identity_id: &str,
+    kind: &str,
+    display_name: &str,
+    seq: i64,
+    sent: bool,
+) {
+    let participant = participants
+        .entry(identity_id.to_string())
+        .or_insert_with(|| ParticipantAccumulator {
+            kind: kind.to_string(),
+            display_name: display_name.to_string(),
+            ..ParticipantAccumulator::default()
+        });
+    if sent {
+        participant.sent += 1;
+        participant.display_name = display_name.to_string();
+        participant.kind = kind.to_string();
+    } else {
+        participant.targeted += 1;
+    }
+    participant.first_seq = Some(participant.first_seq.map_or(seq, |first| first.min(seq)));
+    participant.last_seq = Some(participant.last_seq.map_or(seq, |last| last.max(seq)));
+}
+
+fn project_history_summary_packet(packet: &ProjectHistoryPacket) -> ProjectHistorySummaryPacket {
+    ProjectHistorySummaryPacket {
+        ok: packet.ok,
+        schema_version: packet.schema_version.clone(),
+        fetched_at: packet.fetched_at.clone(),
+        project: packet.project.clone(),
+        actor: packet.actor.clone(),
+        thread_id: packet.thread_id.clone(),
+        event_limit: packet.event_limit,
+        actor_mappings: packet.actor_mappings.clone(),
+        summary: packet.summary.clone(),
+        promotions: packet.promotions.clone(),
+        warnings: packet.warnings.clone(),
+    }
+}
+
+fn project_history_markdown(packet: &ProjectHistoryPacket) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Switchboard Project History: `{}`\n\n",
+        packet.project.room_id
+    ));
+    out.push_str(&format!("- Fetched: `{}`\n", packet.fetched_at));
+    out.push_str(&format!("- Repo: `{}`\n", packet.project.repo_path));
+    if let Some(thread_id) = &packet.thread_id {
+        out.push_str(&format!("- Thread: `{thread_id}`\n"));
+    }
+    out.push_str(&format!(
+        "- Events: `{}`\n- Latch promotions: `{}`\n",
+        packet.summary.event_count, packet.summary.promotion_count
+    ));
+    if let (Some(first), Some(last)) = (packet.summary.first_seq, packet.summary.last_seq) {
+        out.push_str(&format!("- Sequence span: `{first}` to `{last}`\n"));
+    }
+    out.push('\n');
+
+    out.push_str("## Participants\n\n");
+    if packet.summary.participants.is_empty() {
+        out.push_str("_No participants in the selected event window._\n\n");
+    } else {
+        for participant in &packet.summary.participants {
+            out.push_str(&format!(
+                "- {} (`{}`, {}): sent {}, targeted {}\n",
+                participant.display_name,
+                participant.identity_id,
+                participant.kind,
+                participant.sent,
+                participant.targeted
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Event Types\n\n");
+    if packet.summary.events_by_type.is_empty() {
+        out.push_str("_No events in the selected event window._\n\n");
+    } else {
+        for (event_type, count) in &packet.summary.events_by_type {
+            out.push_str(&format!("- `{event_type}`: {count}\n"));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Latch Promotions\n\n");
+    if packet.promotions.is_empty() {
+        out.push_str("_No Switchboard events were promoted into Latch in this selection._\n\n");
+    } else {
+        for promotion in &packet.promotions {
+            let target = promotion
+                .target_latch_actor
+                .as_deref()
+                .map(|actor| format!(" -> `{actor}`"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- `{}` `{}` from `{}` by `{}`{} at `{}`\n",
+                promotion.latch_entity_type,
+                promotion.latch_entity_id,
+                promotion.source_event_id,
+                promotion.latch_actor,
+                target,
+                promotion.created_at
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !packet.warnings.is_empty() {
+        out.push_str("## Warnings\n\n");
+        for warning in &packet.warnings {
+            out.push_str(&format!("- {warning}\n"));
+        }
+        out.push('\n');
+    }
+
+    out.push_str("## Timeline\n\n");
+    if packet.events.is_empty() {
+        out.push_str("_No events in the selected event window._\n");
+    } else {
+        for event in &packet.events {
+            let text = shorten_line(&event_text(event), 180);
+            out.push_str(&format!(
+                "### #{} `{}` {} -> {} `{}`\n\n{}\n\n",
+                event.seq,
+                event.event_type,
+                event.sender.display_name,
+                event.target.kind,
+                event.target.id,
+                text
+            ));
+        }
+    }
+    out
 }
 
 impl LatchPromotionKind {
@@ -3671,6 +4097,134 @@ fn cli_latch_promotions(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cli_history(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    command: HistoryCommand,
+) -> Result<()> {
+    match command {
+        HistoryCommand::Export {
+            project,
+            thread,
+            for_id,
+            actor,
+            limit,
+            format,
+        } => cli_history_export(
+            transport, server, db_path, project, thread, for_id, actor, limit, format,
+        ),
+        HistoryCommand::Summarize {
+            project,
+            thread,
+            for_id,
+            actor,
+            limit,
+            pretty,
+        } => cli_history_summarize(
+            transport, server, db_path, project, thread, for_id, actor, limit, pretty,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cli_history_export(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    project: String,
+    thread: Option<String>,
+    for_id: String,
+    actor: Option<String>,
+    limit: i64,
+    format: String,
+) -> Result<()> {
+    let packet = load_project_history(
+        transport,
+        server,
+        db_path,
+        &project,
+        thread.as_deref(),
+        &for_id,
+        actor.as_deref(),
+        limit,
+    )?;
+    match format.as_str() {
+        "json" => print_json(&packet, false),
+        "md" | "markdown" => {
+            print!("{}", project_history_markdown(&packet));
+            Ok(())
+        }
+        other => Err(anyhow!(
+            "unsupported history export format `{other}`; use json or md"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cli_history_summarize(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    project: String,
+    thread: Option<String>,
+    for_id: String,
+    actor: Option<String>,
+    limit: i64,
+    pretty: bool,
+) -> Result<()> {
+    let packet = load_project_history(
+        transport,
+        server,
+        db_path,
+        &project,
+        thread.as_deref(),
+        &for_id,
+        actor.as_deref(),
+        limit,
+    )?;
+    print_json(&project_history_summary_packet(&packet), pretty)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_project_history(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    project: &str,
+    thread: Option<&str>,
+    for_id: &str,
+    actor: Option<&str>,
+    limit: i64,
+) -> Result<ProjectHistoryPacket> {
+    let limit = history_limit(limit);
+    match transport {
+        TransportMode::Server => {
+            let mut url = format!(
+                "{}/projects/{}/history?for={}&limit={}",
+                trim_server(server),
+                url_encode(project),
+                url_encode(for_id),
+                limit
+            );
+            if let Some(thread) = thread {
+                url.push_str("&thread_id=");
+                url.push_str(&url_encode(thread));
+            }
+            if let Some(actor) = actor {
+                url.push_str("&actor=");
+                url.push_str(&url_encode(actor));
+            }
+            Ok(reqwest::blocking::get(url)?.error_for_status()?.json()?)
+        }
+        TransportMode::Store => {
+            let store = Store::open(db_path)?;
+            store.project_history(project, thread, for_id, actor, limit)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cli_prep(
     transport: TransportMode,
     server: &str,
@@ -4417,6 +4971,105 @@ esac
 
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(log_path);
+        let _ = fs::remove_file(latch_bin);
+        let _ = fs::remove_dir_all(repo);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_history_packet_summarizes_run_context() -> Result<()> {
+        let path = temp_db("project-history");
+        let repo = temp_repo("project-history-repo")?;
+        let latch_bin = fake_latch_bin("history")?;
+        let store = Store::open(&path)?;
+        store.bind_project(BindProjectRequest {
+            room_id: "project.atlas".to_string(),
+            repo_path: repo.display().to_string(),
+            latch_bin: Some(latch_bin.display().to_string()),
+            created_by: Some("human.mark".to_string()),
+        })?;
+        store.set_project_actor_mapping(
+            "project.atlas",
+            SetActorMappingRequest {
+                switchboard_identity_id: "agent.bjarn".to_string(),
+                latch_actor: "bjarn".to_string(),
+            },
+        )?;
+        store.set_project_actor_mapping(
+            "project.atlas",
+            SetActorMappingRequest {
+                switchboard_identity_id: "agent.helix".to_string(),
+                latch_actor: "helix".to_string(),
+            },
+        )?;
+        let source = store.append_event(event_req(
+            "project.atlas",
+            "atlas-improvement-run",
+            "task",
+            agent("agent.bjarn", "Bjarn"),
+            agent_target("agent.helix"),
+            "Please review Atlas history ergonomics.",
+        ))?;
+        store.promote_latch_event(PromoteLatchRequest {
+            source_event_id: source.id.clone(),
+            room_id: None,
+            as_type: LatchPromotionKind::Task,
+            created_by: Some("agent.bjarn".to_string()),
+            latch_actor: None,
+            target_actor: None,
+            title: Some("Review Atlas history ergonomics".to_string()),
+            body: None,
+            priority: None,
+            contract_name: None,
+            contract_version: None,
+            contract_format: None,
+        })?;
+        store.append_event(event_req(
+            "project.atlas",
+            "atlas-improvement-run",
+            "finding",
+            agent("agent.helix", "Helix"),
+            agent_target("agent.bjarn"),
+            "History packet should include review signal.",
+        ))?;
+
+        let packet = store.project_history(
+            "project.atlas",
+            Some("atlas-improvement-run"),
+            "agent.bjarn",
+            None,
+            50,
+        )?;
+
+        assert_eq!(packet.schema_version, "switchboard.project_history.v1");
+        assert_eq!(packet.events.len(), 3);
+        assert_eq!(packet.promotions.len(), 1);
+        assert_eq!(packet.summary.event_count, 3);
+        assert_eq!(packet.summary.promotion_count, 1);
+        assert_eq!(packet.summary.events_by_type["task"], 2);
+        assert_eq!(packet.summary.events_by_type["finding"], 1);
+        assert_eq!(packet.summary.promotions_by_type["task"], 1);
+        assert_eq!(packet.actor.latch_actor, "bjarn");
+        assert_eq!(packet.actor_mappings.len(), 2);
+
+        let helix = packet
+            .summary
+            .participants
+            .iter()
+            .find(|participant| participant.identity_id == "agent.helix")
+            .expect("Helix participant summary");
+        assert_eq!(helix.sent, 1);
+        assert_eq!(helix.targeted, 1);
+
+        let summary = project_history_summary_packet(&packet);
+        assert_eq!(summary.summary.last_seq, Some(3));
+        let markdown = project_history_markdown(&packet);
+        assert!(markdown.contains("# Switchboard Project History: `project.atlas`"));
+        assert!(markdown.contains("`task` `task01`"));
+        assert!(markdown.contains("History packet should include review signal."));
+
+        let _ = fs::remove_file(path);
         let _ = fs::remove_file(latch_bin);
         let _ = fs::remove_dir_all(repo);
         Ok(())

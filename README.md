@@ -170,6 +170,22 @@ Gather pre-work context:
 cargo run -- --transport store prep project.latch --for agent.bjarn --pretty
 ```
 
+Export or summarize a whole project run after work:
+
+```bash
+cargo run -- --transport store history summarize \
+  --project project.latch \
+  --thread latch-ui-pass \
+  --for agent.bjarn \
+  --pretty
+
+cargo run -- --transport store history export \
+  --project project.latch \
+  --thread latch-ui-pass \
+  --for agent.bjarn \
+  --format md
+```
+
 Promote a Switchboard event into a durable Latch task:
 
 ```bash

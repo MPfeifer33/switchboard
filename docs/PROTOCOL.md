@@ -128,6 +128,7 @@ later if bidirectional transport becomes worth the dependency and complexity.
 - `GET /projects/{room_id}/actor-mappings`
 - `POST /projects/{room_id}/actor-mappings`
 - `GET /projects/{room_id}/latch-context?for=...&actor=...`
+- `GET /projects/{room_id}/history?thread_id=...&for=...&actor=...&limit=...`
 - `GET /latch/promotions?room_id=...&source_event_id=...`
 - `POST /latch/promotions`
 - `GET /events?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...&limit=...`
@@ -155,6 +156,8 @@ switchboard project bind project.latch /home/mpfeifer/projects/latch --latch-bin
 switchboard project actor-map project.latch agent.bjarn bjarn
 switchboard project context project.latch --for agent.bjarn
 switchboard prep project.latch --for agent.bjarn
+switchboard history summarize --project project.latch --thread ui-pass --for agent.bjarn
+switchboard history export --project project.latch --thread ui-pass --for agent.bjarn --format md
 switchboard send room_ops "hello"
 switchboard send a2a "Helix, please review this." --type task --to agent.helix --thread ui-pass
 switchboard latch promote evt_000000000123 --as task --to agent.helix --by agent.bjarn
@@ -174,6 +177,7 @@ switchboard --transport store watch a2a --thread ui-pass --for agent.bjarn
 switchboard --transport store --db .switchboard/switchboard.sqlite demo --room a2a-lab
 switchboard --transport store --db .switchboard/switchboard.sqlite project context project.latch --for agent.bjarn
 switchboard --transport store --db .switchboard/switchboard.sqlite latch promote evt_000000000123 --as hazard --by agent.bjarn
+switchboard --transport store --db .switchboard/switchboard.sqlite history export --project project.latch --format json
 ```
 
 `server` transport uses HTTP/SSE. `store` transport uses direct SQLite and polls
@@ -207,6 +211,11 @@ then appends a summary event with `meta.latch_ref`.
 Promotion receipts are idempotent by `source_event_id` plus Latch entity type.
 Repeating the same promotion returns the stored Latch entity instead of creating
 a duplicate durable record.
+
+Project history packets combine the current room binding, actor mappings,
+Switchboard events, promotion receipts, and current Latch context into one
+reviewable run artifact. Use JSON for agent analysis and Markdown for human
+handoff/review.
 
 ## Design Principle
 

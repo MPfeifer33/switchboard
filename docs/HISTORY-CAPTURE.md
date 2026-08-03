@@ -202,6 +202,9 @@ switchboard export --room <room> --format json
 switchboard export --thread <thread> --format json
 switchboard latch promotions --room <room> --pretty
 switchboard prep <project-room> --for <identity> --pretty
+switchboard history summarize --project <room> --thread <thread> --for <identity> --pretty
+switchboard history export --project <room> --thread <thread> --for <identity> --format json
+switchboard history export --project <room> --thread <thread> --for <identity> --format md
 ```
 
 Latch:
@@ -232,6 +235,23 @@ This is enough to answer:
 - what durable Latch entity was created
 - which room/thread originated it
 - whether a duplicate promotion was prevented
+- who participated in a project run and who was targeted for review/action
+- what the final current Latch context looked like when the run packet was captured
+
+`switchboard history export` is the first run-packet surface. It emits
+`switchboard.project_history.v1`, which contains:
+
+- the project binding
+- the selected thread, if any
+- actor mapping rows
+- deterministic summary counts
+- full Switchboard events in the selected room/thread window
+- Latch promotion receipts for that room/thread
+- current project-wide and personal Latch context
+- warnings, including missing actor mappings
+
+`--format json` is intended for agents and later analysis. `--format md` is
+intended for quick human review after a run.
 
 ## Gaps To Close
 
@@ -355,33 +375,35 @@ This gives useful trend data without needing to replay every event every time.
 
 ## First Next Slice
 
-Implement:
+Implemented first:
 
 ```bash
-switchboard history export --project <room> --format jsonl
+switchboard history export --project <room> --format json
+switchboard history export --project <room> --format md
+switchboard history summarize --project <room> --pretty
 ```
 
-Minimum export contents:
+Current export contents:
 
 - Switchboard events for the room
 - project binding
 - actor mappings for the repo
 - promotion receipts for the room
-
-Then add:
-
-```bash
-switchboard history summarize --project <room> --pretty
-```
-
-Minimum summary:
-
 - events by type
 - promotions by type
-- top senders
-- open targeted tasks
+- participants with sent/targeted counts
+- current Latch context for the selected actor
 - actor mapping coverage
 - Latch entity refs created
+
+Still planned:
+
+```bash
+switchboard history export --project <room> --format jsonl
+```
+
+The JSONL form should normalize events, mappings, promotions, and later Latch
+events into one row-oriented activity ledger for cross-project trend analysis.
 
 ## Product Rule
 
