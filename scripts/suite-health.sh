@@ -106,6 +106,9 @@ witness_id="$(jq -r '.evidence_id' "$TMP/witness-run.json")"
 witness --repo "$witness_repo" --format json verify "$witness_id" > "$TMP/witness-verify.json"
 check_json "witness verify contract" "$TMP/witness-verify.json" \
   '.ok == true and .verified == true and .reason == "valid"'
+witness --repo "$witness_repo" --format json doctor > "$TMP/witness-doctor.json"
+check_json "witness doctor contract" "$TMP/witness-doctor.json" \
+  '.ok == true and .doctor.schema_version == "witness.doctor.v1" and (.doctor.status | type) == "string" and (.doctor.action_level | type) == "string" and (.doctor.gates | type) == "object" and (.doctor.recommended_commands | type) == "array"'
 
 switch_db="$TMP/switchboard.sqlite"
 switchboard --db "$switch_db" --transport store send project.suite-health \
