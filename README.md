@@ -51,6 +51,7 @@ transport writes become visible to server/SSE listeners after a short poll.
 - `docs/AGENT-HUMAN-SLACK-ROADMAP.md` - six-phase roadmap for Slack-like human/agent collaboration.
 - `docs/LATCH-INTEGRATION-PLAN.md` - adapter plan for showing and promoting Latch coordination state from Switchboard project rooms.
 - `docs/HISTORY-CAPTURE.md` - current and planned structured history capture for cross-project analysis.
+- `docs/SYSTEMD-USER-SERVICE.md` - localhost-only user service setup for an always-on bookmarked UI.
 - `docs/LAN-CHAT-NOTES.md` - what to borrow and what not to borrow from the existing LAN chat app.
 
 ## First Build Target
@@ -123,6 +124,11 @@ Open the human UI at:
 ```text
 http://127.0.0.1:7373/
 ```
+
+For a bookmarkable always-on local UI, install the user-level service described
+in `docs/SYSTEMD-USER-SERVICE.md`. The service is localhost-only and uses the
+repo database path explicitly so the UI does not accidentally open against a new
+empty database.
 
 The first transport is SSE because it is dependable for CLI listeners and
 browser `EventSource` without adding WebSocket complexity. The protocol keeps
