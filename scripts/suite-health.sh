@@ -60,6 +60,9 @@ latch --repo "$latch_repo" --actor suite --format json init > "$TMP/latch-init.j
 check_json "latch init contract" "$TMP/latch-init.json" '.ok == true'
 latch --repo "$latch_repo" --actor suite --format json task add --to suite --title "suite health" --priority normal > "$TMP/latch-task.json"
 check_json "latch task contract" "$TMP/latch-task.json" '.ok == true and (.task.id | type) == "string"'
+latch --repo "$latch_repo" --actor suite --format json doctor --for suite > "$TMP/latch-doctor.json"
+check_json "latch doctor contract" "$TMP/latch-doctor.json" \
+  '.ok == true and .doctor.schema_version == "latch.doctor.v1" and (.doctor.status | type) == "string" and (.doctor.action_level | type) == "string" and (.doctor.gates | type) == "object" and (.doctor.recommended_commands | type) == "array"'
 latch --repo "$latch_repo" --actor suite --format json context --for suite > "$TMP/latch-context.json"
 check_json "latch context contract" "$TMP/latch-context.json" '.ok == true and (.context.actor == "suite")'
 
