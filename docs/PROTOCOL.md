@@ -217,6 +217,18 @@ Switchboard events, promotion receipts, and current Latch context into one
 reviewable run artifact. Use JSON for agent analysis and Markdown for human
 handoff/review.
 
+`switchboard.project_history.v1` includes:
+
+- `event_window`: the selected event range and completeness signal, including
+  requested limit, included count, selected total count, first/last sequence,
+  latest room sequence, and `truncated`.
+- `context_status`: `live`, `partial`, or `failed` status for Latch context
+  retrieval, with per-part errors for project and personal context.
+
+Agents should treat `summary` counts as counts for the included event window.
+If `event_window.truncated` is true, fetch a narrower thread/window or raise the
+limit before making whole-run claims.
+
 ## Design Principle
 
 The protocol should make the useful thing explicit. If an agent is asking for approval, that is not just a chat message with scary wording. It is an `approval_request`.

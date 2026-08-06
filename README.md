@@ -105,6 +105,15 @@ Run the no-human two-agent demo:
 scripts/demo-two-agents.sh
 ```
 
+Check installed CLI health across the local agent-tool suite:
+
+```bash
+scripts/suite-health.sh
+```
+
+This script runs against PATH binaries, not `target/debug`, so it catches stale
+installs after a source branch has been accepted.
+
 Run the same no-human demo without TCP, using direct store transport:
 
 ```bash
@@ -191,6 +200,12 @@ cargo run -- --transport store history export \
   --for agent.bjarn \
   --format md
 ```
+
+History packets include an explicit `event_window` and `context_status`.
+`event_window.truncated` tells agents whether the selected room/thread window
+was complete for the requested limit. `context_status` tells whether Latch
+project/personal context was live, partial, or unavailable when the packet was
+captured.
 
 Promote a Switchboard event into a durable Latch task:
 

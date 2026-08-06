@@ -64,6 +64,22 @@ Check status:
 systemctl --user status switchboard
 ```
 
+Verify it will be started for future user sessions:
+
+```bash
+systemctl --user is-enabled switchboard
+```
+
+On machines where Switchboard should start before the first graphical login,
+enable lingering for the user:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+For normal desktop use, an enabled user service restarts after the user logs in
+following a full PC restart.
+
 Follow logs:
 
 ```bash
@@ -107,3 +123,11 @@ ss -ltnp | rg ':7373'
 If the UI opens but looks empty, check which room is selected. `ops` may have no
 events while rooms like `a2a`, `project.atlas`, or `project.sentinel` contain
 history.
+
+After installing a new Switchboard binary, restart the service and run the suite
+health check:
+
+```bash
+systemctl --user restart switchboard
+/home/mpfeifer/projects/switchboard/scripts/suite-health.sh
+```

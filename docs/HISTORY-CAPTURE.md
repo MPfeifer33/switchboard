@@ -243,15 +243,26 @@ This is enough to answer:
 
 - the project binding
 - the selected thread, if any
+- an `event_window` that reports `after_seq`, requested `limit`, included
+  count, selected total count, first/last sequence, latest room sequence, and
+  whether the packet was truncated
 - actor mapping rows
 - deterministic summary counts
 - full Switchboard events in the selected room/thread window
 - Latch promotion receipts for that room/thread
 - current project-wide and personal Latch context
+- `context_status`, reporting whether Latch context was `live`, `partial`, or
+  `failed` when the packet was captured
 - warnings, including missing actor mappings
 
 `--format json` is intended for agents and later analysis. `--format md` is
 intended for quick human review after a run.
+
+History export should prefer partial-but-honest packets over all-or-nothing
+failure when the Switchboard event history is readable but live Latch context is
+unavailable. In that case `events`, `summary`, and promotion receipts remain
+present, context fields are null where unavailable, `context_status` identifies
+the failed part, and `warnings` carries the error text.
 
 ## Gaps To Close
 

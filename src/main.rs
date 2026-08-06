@@ -49,6 +49,7 @@ const IDENTITY_KINDS: &[&str] = &["human", "agent", "service", "system"];
 #[derive(Parser, Debug)]
 #[command(name = "switchboard")]
 #[command(about = "Local-first operations room for humans and agents")]
+#[command(version)]
 struct Args {
     #[arg(long, global = true, default_value = DEFAULT_SERVER)]
     server: String,
@@ -736,6 +737,53 @@ struct ProjectContextResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ContextStatus {
+    status: String,
+    project_context: ContextPartStatus,
+    personal_context: ContextPartStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ContextPartStatus {
+    status: String,
+    error: Option<String>,
+}
+
+impl ContextStatus {
+    fn from_parts(project_context: ContextPartStatus, personal_context: ContextPartStatus) -> Self {
+        let status = match (
+            project_context.status.as_str(),
+            personal_context.status.as_str(),
+        ) {
+            ("live", "live") => "live",
+            ("failed", "failed") => "failed",
+            _ => "partial",
+        };
+        Self {
+            status: status.to_string(),
+            project_context,
+            personal_context,
+        }
+    }
+}
+
+impl ContextPartStatus {
+    fn live() -> Self {
+        Self {
+            status: "live".to_string(),
+            error: None,
+        }
+    }
+
+    fn failed(error: String) -> Self {
+        Self {
+            status: "failed".to_string(),
+            error: Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct LatchPromotion {
     source_event_id: String,
     source_seq: i64,
@@ -818,6 +866,8 @@ struct ProjectHistoryPacket {
     actor: LatchActorResolution,
     thread_id: Option<String>,
     event_limit: i64,
+    event_window: EventWindow,
+    context_status: ContextStatus,
     actor_mappings: Vec<LatchActorMapping>,
     summary: ProjectHistorySummary,
     events: Vec<SwitchEvent>,
@@ -863,6 +913,8 @@ struct ProjectHistorySummaryPacket {
     actor: LatchActorResolution,
     thread_id: Option<String>,
     event_limit: i64,
+    event_window: EventWindow,
+    context_status: ContextStatus,
     actor_mappings: Vec<LatchActorMapping>,
     summary: ProjectHistorySummary,
     promotions: Vec<LatchPromotion>,
@@ -877,6 +929,18 @@ struct ParticipantAccumulator {
     targeted: usize,
     first_seq: Option<i64>,
     last_seq: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EventWindow {
+    after_seq: i64,
+    limit: i64,
+    included: usize,
+    truncated: bool,
+    first_seq: Option<i64>,
+    last_seq: Option<i64>,
+    selected_total_count: i64,
+    room_latest_seq: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2095,11 +2159,23 @@ impl Store {
         for_id: &str,
         actor_override: Option<&str>,
     ) -> Result<ProjectContextResponse> {
+        let (context, _status) =
+            self.project_latch_context_inner(room_id, for_id, actor_override, false)?;
+        Ok(context)
+    }
+
+    fn project_latch_context_inner(
+        &self,
+        room_id: &str,
+        for_id: &str,
+        actor_override: Option<&str>,
+        allow_partial: bool,
+    ) -> Result<(ProjectContextResponse, ContextStatus)> {
         validate_id(for_id, "Switchboard identity id")?;
         let project = self.project_by_room(room_id)?;
         let actor = self.resolve_latch_actor(&project, for_id, actor_override)?;
         let switchboard_identity = self.identity_by_id(for_id).ok();
-        let project_status = run_latch_json(
+        let project_status_result = run_latch_json(
             &project,
             [
                 "--repo",
@@ -2110,8 +2186,8 @@ impl Store {
                 "json",
                 "status",
             ],
-        )?;
-        let personal_context = run_latch_json(
+        );
+        let personal_context_result = run_latch_json(
             &project,
             [
                 "--repo",
@@ -2124,7 +2200,7 @@ impl Store {
                 "--for",
                 &actor.latch_actor,
             ],
-        )?;
+        );
         let mut warnings = Vec::new();
         if !actor.mapped && actor_override.is_none() {
             warnings.push(format!(
@@ -2132,22 +2208,115 @@ impl Store {
                 actor.switchboard_identity_id, actor.latch_actor
             ));
         }
-        Ok(ProjectContextResponse {
-            ok: true,
-            project,
-            switchboard_identity,
-            actor,
-            fetched_at: now(),
-            project_context: project_status
-                .get("status")
-                .cloned()
-                .unwrap_or(project_status),
-            personal_context: personal_context
-                .get("context")
-                .cloned()
-                .unwrap_or(personal_context),
-            warnings,
+
+        let (project_context, project_context_status) = match project_status_result {
+            Ok(project_status) => (
+                project_status
+                    .get("status")
+                    .cloned()
+                    .unwrap_or(project_status),
+                ContextPartStatus::live(),
+            ),
+            Err(err) if allow_partial => {
+                let error = err.to_string();
+                warnings.push(format!("project Latch status unavailable: {error}"));
+                (Value::Null, ContextPartStatus::failed(error))
+            }
+            Err(err) => return Err(err),
+        };
+        let (personal_context, personal_context_status) = match personal_context_result {
+            Ok(personal_context) => (
+                personal_context
+                    .get("context")
+                    .cloned()
+                    .unwrap_or(personal_context),
+                ContextPartStatus::live(),
+            ),
+            Err(err) if allow_partial => {
+                let error = err.to_string();
+                warnings.push(format!("personal Latch context unavailable: {error}"));
+                (Value::Null, ContextPartStatus::failed(error))
+            }
+            Err(err) => return Err(err),
+        };
+        let context_status =
+            ContextStatus::from_parts(project_context_status, personal_context_status);
+
+        Ok((
+            ProjectContextResponse {
+                ok: true,
+                project,
+                switchboard_identity,
+                actor,
+                fetched_at: now(),
+                project_context,
+                personal_context,
+                warnings,
+            },
+            context_status,
+        ))
+    }
+
+    fn event_window(
+        &self,
+        room_id: Option<&str>,
+        thread_id: Option<&str>,
+        after_seq: i64,
+        limit: i64,
+        events: &[SwitchEvent],
+    ) -> Result<EventWindow> {
+        let selected_total_count = self.count_events(room_id, thread_id, None, None, after_seq)?;
+        let room_latest_seq = match room_id {
+            Some(room_id) => self.latest_seq_for_room(room_id)?,
+            None => Some(self.latest_seq()?),
+        };
+        Ok(EventWindow {
+            after_seq,
+            limit,
+            included: events.len(),
+            truncated: selected_total_count > events.len() as i64,
+            first_seq: events.first().map(|event| event.seq),
+            last_seq: events.last().map(|event| event.seq),
+            selected_total_count,
+            room_latest_seq,
         })
+    }
+
+    fn count_events(
+        &self,
+        room_id: Option<&str>,
+        thread_id: Option<&str>,
+        target_kind: Option<&str>,
+        target_id: Option<&str>,
+        after_seq: i64,
+    ) -> Result<i64> {
+        validate_optional_id(room_id, "room id")?;
+        validate_optional_id(thread_id, "thread id")?;
+        validate_optional_id(target_kind, "target kind")?;
+        validate_optional_id(target_id, "target id")?;
+        let count = self.conn.query_row(
+            r#"
+            SELECT COUNT(*) FROM events
+            WHERE seq > ?1
+              AND (?2 IS NULL OR room_id = ?2)
+              AND (?3 IS NULL OR thread_id = ?3)
+              AND (?4 IS NULL OR target_kind = ?4)
+              AND (?5 IS NULL OR target_id = ?5)
+            "#,
+            params![after_seq, room_id, thread_id, target_kind, target_id],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
+    fn latest_seq_for_room(&self, room_id: &str) -> Result<Option<i64>> {
+        validate_id(room_id, "room id")?;
+        let latest = self.conn.query_row(
+            "SELECT MAX(seq) FROM events WHERE room_id = ?1",
+            params![room_id],
+            |row| row.get(0),
+        )?;
+        Ok(latest)
     }
 
     fn project_history(
@@ -2159,9 +2328,11 @@ impl Store {
         limit: i64,
     ) -> Result<ProjectHistoryPacket> {
         let limit = history_limit(limit);
-        let context = self.project_latch_context(room_id, for_id, actor_override)?;
+        let (context, context_status) =
+            self.project_latch_context_inner(room_id, for_id, actor_override, true)?;
         let actor_mappings = self.list_project_actor_mappings(room_id)?;
         let events = self.list_events(Some(room_id), thread_id, None, None, 0, limit)?;
+        let event_window = self.event_window(Some(room_id), thread_id, 0, limit, &events)?;
         let promotions = self
             .list_latch_promotions(Some(room_id), None)?
             .into_iter()
@@ -2187,6 +2358,8 @@ impl Store {
             actor: context.actor,
             thread_id: thread_id.map(ToString::to_string),
             event_limit: limit,
+            event_window,
+            context_status,
             actor_mappings,
             summary,
             events,
@@ -2919,6 +3092,8 @@ fn project_history_summary_packet(packet: &ProjectHistoryPacket) -> ProjectHisto
         actor: packet.actor.clone(),
         thread_id: packet.thread_id.clone(),
         event_limit: packet.event_limit,
+        event_window: packet.event_window.clone(),
+        context_status: packet.context_status.clone(),
         actor_mappings: packet.actor_mappings.clone(),
         summary: packet.summary.clone(),
         promotions: packet.promotions.clone(),
@@ -2940,6 +3115,16 @@ fn project_history_markdown(packet: &ProjectHistoryPacket) -> String {
     out.push_str(&format!(
         "- Events: `{}`\n- Latch promotions: `{}`\n",
         packet.summary.event_count, packet.summary.promotion_count
+    ));
+    out.push_str(&format!(
+        "- Event window: included `{}` of `{}` matching event(s), truncated: `{}`\n",
+        packet.event_window.included,
+        packet.event_window.selected_total_count,
+        packet.event_window.truncated
+    ));
+    out.push_str(&format!(
+        "- Latch context status: `{}`\n",
+        packet.context_status.status
     ));
     if let (Some(first), Some(last)) = (packet.summary.first_seq, packet.summary.last_seq) {
         out.push_str(&format!("- Sequence span: `{first}` to `{last}`\n"));
@@ -5052,6 +5237,14 @@ esac
         assert_eq!(packet.summary.promotions_by_type["task"], 1);
         assert_eq!(packet.actor.latch_actor, "bjarn");
         assert_eq!(packet.actor_mappings.len(), 2);
+        assert_eq!(packet.context_status.status, "live");
+        assert_eq!(packet.event_window.after_seq, 0);
+        assert_eq!(packet.event_window.limit, 50);
+        assert_eq!(packet.event_window.included, 3);
+        assert_eq!(packet.event_window.selected_total_count, 3);
+        assert!(!packet.event_window.truncated);
+        assert_eq!(packet.event_window.first_seq, Some(1));
+        assert_eq!(packet.event_window.last_seq, Some(3));
 
         let helix = packet
             .summary
@@ -5064,10 +5257,79 @@ esac
 
         let summary = project_history_summary_packet(&packet);
         assert_eq!(summary.summary.last_seq, Some(3));
+        assert_eq!(summary.event_window.included, 3);
+        assert_eq!(summary.context_status.status, "live");
         let markdown = project_history_markdown(&packet);
         assert!(markdown.contains("# Switchboard Project History: `project.atlas`"));
+        assert!(markdown.contains("Event window: included `3` of `3`"));
+        assert!(markdown.contains("Latch context status: `live`"));
         assert!(markdown.contains("`task` `task01`"));
         assert!(markdown.contains("History packet should include review signal."));
+
+        let truncated = store.project_history(
+            "project.atlas",
+            Some("atlas-improvement-run"),
+            "agent.bjarn",
+            None,
+            2,
+        )?;
+        assert_eq!(truncated.events.len(), 2);
+        assert_eq!(truncated.event_window.included, 2);
+        assert_eq!(truncated.event_window.selected_total_count, 3);
+        assert!(truncated.event_window.truncated);
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(latch_bin);
+        let _ = fs::remove_dir_all(repo);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_history_reports_context_failure_without_dropping_events() -> Result<()> {
+        let path = temp_db("project-history-context-failure");
+        let repo = temp_repo("project-history-context-failure-repo")?;
+        let latch_bin = repo.join("failing-latch");
+        fs::write(
+            &latch_bin,
+            "#!/bin/sh\nprintf '%s\n' 'simulated latch failure' >&2\nexit 1\n",
+        )?;
+        let mut perms = fs::metadata(&latch_bin)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&latch_bin, perms)?;
+        let store = Store::open(&path)?;
+        store.bind_project(BindProjectRequest {
+            room_id: "project.failure".to_string(),
+            repo_path: repo.display().to_string(),
+            latch_bin: Some(latch_bin.display().to_string()),
+            created_by: Some("human.mark".to_string()),
+        })?;
+        store.append_event(event_req(
+            "project.failure",
+            "context-failure",
+            "finding",
+            agent("agent.bjarn", "Bjarn"),
+            agent_target("agent.helix"),
+            "History should survive unavailable Latch context.",
+        ))?;
+
+        let packet = store.project_history(
+            "project.failure",
+            Some("context-failure"),
+            "agent.bjarn",
+            None,
+            50,
+        )?;
+
+        assert_eq!(packet.events.len(), 1);
+        assert_eq!(packet.event_window.included, 1);
+        assert_eq!(packet.context_status.status, "failed");
+        assert_eq!(packet.context_status.project_context.status, "failed");
+        assert_eq!(packet.context_status.personal_context.status, "failed");
+        assert!(packet
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Latch")));
 
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(latch_bin);
