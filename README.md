@@ -46,6 +46,7 @@ transport writes become visible to server/SSE listeners after a short poll.
 - `docs/MVP.md` - first working milestone.
 - `docs/ARCHITECTURE.md` - component and storage design.
 - `docs/PROTOCOL.md` - event model, API, CLI contract.
+- `docs/AGENT-TOOLS-SUITE-GUIDE.md` - one-file field guide for agents using Probe, Latch, Atlas, Sentinel, Witness, and Switchboard together.
 - `docs/COORDINATION.md` - Bjarn and Helix responsibility split.
 - `docs/UI-CONTRACT.md` - executable UI/API contract for the first Helix pass.
 - `docs/AGENT-HUMAN-SLACK-ROADMAP.md` - six-phase roadmap for Slack-like human/agent collaboration.
