@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="${ROOT:-/home/mpfeifer/projects}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ROOT="${ROOT:-$DEFAULT_ROOT}"
 SWITCHBOARD_DB="${SWITCHBOARD_DB:-$ROOT/switchboard/.switchboard/switchboard.sqlite}"
 
 need() {
@@ -112,7 +114,7 @@ check_json "witness doctor contract" "$TMP/witness-doctor.json" \
 
 switch_db="$TMP/switchboard.sqlite"
 switchboard --db "$switch_db" --transport store send project.suite-health \
-  --from agent.bjarn --display Bjarn --type finding --thread suite-health --to agent.helix \
+  --from agent.builder --display Builder --type finding --thread suite-health --to agent.reviewer \
   "suite health smoke" > "$TMP/switchboard-send.json"
 check_json "switchboard send contract" "$TMP/switchboard-send.json" \
   '.seq == 1 and .room_id == "project.suite-health" and .type == "finding"'
@@ -120,11 +122,11 @@ switchboard --db "$switch_db" --transport store project bind project.suite-healt
   --latch-bin "$(command -v latch)" > "$TMP/switchboard-bind.json"
 check_json "switchboard project bind contract" "$TMP/switchboard-bind.json" \
   '.room_id == "project.suite-health" and (.repo_path | type) == "string"'
-switchboard --db "$switch_db" --transport store project actor-map project.suite-health agent.bjarn suite > "$TMP/switchboard-map.json"
+switchboard --db "$switch_db" --transport store project actor-map project.suite-health agent.builder suite > "$TMP/switchboard-map.json"
 check_json "switchboard actor map contract" "$TMP/switchboard-map.json" \
-  '.switchboard_identity_id == "agent.bjarn" and .latch_actor == "suite"'
+  '.switchboard_identity_id == "agent.builder" and .latch_actor == "suite"'
 switchboard --db "$switch_db" --transport store history export \
-  --project project.suite-health --thread suite-health --for agent.bjarn --format json > "$TMP/switchboard-history.json"
+  --project project.suite-health --thread suite-health --for agent.builder --format json > "$TMP/switchboard-history.json"
 check_json "switchboard history contract" "$TMP/switchboard-history.json" \
   '.ok == true and .schema_version == "switchboard.project_history.v1" and .event_window.included == 1 and .event_window.truncated == false and .context_status.status == "live"'
 

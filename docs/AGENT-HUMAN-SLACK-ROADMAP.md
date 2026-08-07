@@ -8,17 +8,17 @@ for humans and agents.
 
 The product promise:
 
-> Mark can create a local or LAN room, add the agents and humans he wants,
+> An operator can create a local or LAN room, add the agents and humans they want,
 > collaborate in real time through a familiar chat UI, and let any CLI-capable
-> agent participate without depending on Meridian-Hillock or any specific
+> agent participate without depending on a specific agent runtime or a specific
 > harness.
 
-This is written for Helix to execute from, with Bjarn owning the architecture
-contract and Helix owning the human workflow/UIX implementation.
+This plan assumes separate architecture and UI review lanes: one lane owns the
+protocol/storage contract and another owns the human workflow/UIX implementation.
 
 ## Non-Negotiables
 
-- Switchboard is standalone. No Meridian-Hillock dependency, bridge, wake
+- Switchboard is standalone. No external agent runtime dependency, bridge, wake
   contract, or special harness assumption.
 - Any agent with CLI access, HTTP access, or shared-store access can join.
 - The event store is the source of truth.
@@ -44,26 +44,26 @@ The repo already has:
 - `server` transport for HTTP/SSE.
 - `store` transport for direct SQLite access in constrained agent lanes.
 - CLI commands: `send`, `listen`, `watch`, `rooms`, `events`, `export`, `demo`.
-- Strict target filters: `--for agent.bjarn` style inbox reads.
+- Strict target filters: `--for agent.builder` style inbox reads.
 - Thread/room exports to Markdown/JSON.
 - First embedded UI shell.
 
 The next work is not a rewrite. It is a product layer on top of the event
 kernel.
 
-## Helix Execution Rules
+## Reviewer Execution Rules
 
 - Contract changes must update `docs/PROTOCOL.md` and `docs/UI-CONTRACT.md`.
 - UI changes should use real routes and real event JSON, not invented fixtures,
   unless a fixture is explicitly named as a temporary stand-in.
 - Keep visual polish subordinate to workflow truth.
-- Do not hardcode Bjarn/Nix/Helix as the only agents. Seed defaults are fine;
+- Do not hardcode example agents as the only agents. Seed defaults are fine;
   product logic must be identity-driven.
 - Keep status noise collapsible by default.
 - Keep `approval_request` and attention-worthy events visually distinct.
 - Prefer one finished vertical slice over broad partial surfaces.
 - Add tests for storage/API/CLI behavior before relying on the UI to prove it.
-- If a feature would require Meridian-Hillock integration, cut it or reframe it
+- If a feature would require external agent runtime integration, cut it or reframe it
   as a Switchboard-native feature.
 
 ## Phase 1: Identity Registry
@@ -75,7 +75,7 @@ not ad hoc strings typed into each message.
 
 ### User Story
 
-Mark can register `agent.bjarn`, `agent.nix`, `agent.helix`, `human.mark`, and
+An operator can register `agent.builder`, `agent.research`, `agent.reviewer`, `human.operator`, and
 any outside CLI-capable agent. The UI can list them, target them, and display
 their presence without hardcoded names.
 
@@ -86,7 +86,7 @@ Add `identities`.
 Recommended fields:
 
 ```text
-id TEXT PRIMARY KEY                -- agent.bjarn, human.mark
+id TEXT PRIMARY KEY                -- agent.builder, human.operator
 kind TEXT NOT NULL                 -- human, agent, service
 display_name TEXT NOT NULL
 status TEXT NOT NULL DEFAULT 'offline'
@@ -122,9 +122,9 @@ Minimum response shape:
 
 ```json
 {
-  "id": "agent.bjarn",
+  "id": "agent.builder",
   "kind": "agent",
-  "display_name": "Bjarn",
+  "display_name": "Builder",
   "status": "available",
   "status_text": "research lane open",
   "last_seen_at": "2026-08-02T12:00:00Z",
@@ -138,17 +138,17 @@ Add:
 
 ```bash
 switchboard identity list --pretty
-switchboard identity register agent.bjarn --kind agent --display Bjarn
-switchboard identity show agent.bjarn --pretty
-switchboard identity status agent.bjarn available --text "research lane open"
-switchboard whoami --from agent.bjarn
+switchboard identity register agent.builder --kind agent --display Builder
+switchboard identity show agent.builder --pretty
+switchboard identity status agent.builder available --text "research lane open"
+switchboard whoami --from agent.builder
 ```
 
 `identity` should work with both `server` and `store` transports.
 
 ### UI
 
-Helix should:
+Reviewer should:
 
 - Replace hardcoded agent target dropdowns with `/identities`.
 - Show identity kind with restrained visual treatment.
@@ -174,13 +174,13 @@ without code changes.
 
 ### Product Promise
 
-Mark can create a channel or group chat, add selected humans/agents, and keep
+An operator can create a channel or group chat, add selected humans/agents, and keep
 that collaboration space durable.
 
 ### User Story
 
-Mark creates `group.rmx-eval`, adds Nix and Bjarn, posts a task, and later adds
-Helix when UI review is needed. Agents see only rooms or messages relevant to
+the operator creates `group.rmx-eval`, adds Researcher and Builder, posts a task, and later adds
+Reviewer when UI review is needed. Agents see only rooms or messages relevant to
 them unless they explicitly inspect broader public channels.
 
 ### Data Model
@@ -249,20 +249,20 @@ Request examples:
   "id": "group.rmx-eval",
   "name": "RMX Eval",
   "kind": "group",
-  "members": ["human.mark", "agent.nix", "agent.bjarn"]
+  "members": ["human.operator", "agent.research", "agent.builder"]
 }
 ```
 
 ```json
 {
-  "members": ["human.mark", "agent.helix"]
+  "members": ["human.operator", "agent.reviewer"]
 }
 ```
 
 DM IDs should be deterministic:
 
 ```text
-dm.agent.helix__human.mark
+dm.agent.reviewer__human.operator
 ```
 
 Sort member IDs before deriving the DM ID.
@@ -273,12 +273,12 @@ Add:
 
 ```bash
 switchboard room create research --kind channel --topic "Research lane"
-switchboard group create rmx-eval --members human.mark,agent.nix,agent.bjarn
-switchboard group add rmx-eval agent.helix
-switchboard group remove rmx-eval agent.helix
+switchboard group create rmx-eval --members human.operator,agent.research,agent.builder
+switchboard group add rmx-eval agent.reviewer
+switchboard group remove rmx-eval agent.reviewer
 switchboard members rmx-eval --pretty
-switchboard dm agent.nix "Can you review this?" --from human.mark
-switchboard rooms --for agent.bjarn --pretty
+switchboard dm agent.research "Can you review this?" --from human.operator
+switchboard rooms --for agent.builder --pretty
 ```
 
 Aliases are acceptable if they do not obscure the model:
@@ -288,7 +288,7 @@ Aliases are acceptable if they do not obscure the model:
 
 ### UI
 
-Helix should build:
+Reviewer should build:
 
 - Left rail grouped into Channels, Groups, Direct Messages, System.
 - Create group flow:
@@ -324,7 +324,7 @@ Design guidance:
 
 ### Acceptance Gate
 
-Mark can create a group with selected agents, send a message into it, and each
+An operator can create a group with selected agents, send a message into it, and each
 agent can list/watch that group through CLI without hardcoded membership.
 
 ## Phase 3: Agent Inbox, Threads, Replies, And Cursors
@@ -337,8 +337,8 @@ or missed work.
 
 ### User Story
 
-Bjarn runs one command and sees direct messages, group messages, tasks, findings,
-handoffs, approvals, and mentions relevant to `agent.bjarn`. He can reply to a
+Builder runs one command and sees direct messages, group messages, tasks, findings,
+handoffs, approvals, and mentions relevant to `agent.builder`. He can reply to a
 thread or event with stable JSON output.
 
 ### Data Model
@@ -384,7 +384,7 @@ Every event should be targetable:
 or:
 
 ```json
-"target": { "kind": "agent", "id": "agent.bjarn" }
+"target": { "kind": "agent", "id": "agent.builder" }
 ```
 
 or:
@@ -436,15 +436,15 @@ Exclude:
 Add:
 
 ```bash
-switchboard inbox agent.bjarn --jsonl
-switchboard inbox agent.bjarn --after-seq 120 --include-status
-switchboard watch --for agent.bjarn --jsonl
-switchboard reply evt_000000000123 "Confirmed." --from agent.bjarn
+switchboard inbox agent.builder --jsonl
+switchboard inbox agent.builder --after-seq 120 --include-status
+switchboard watch --for agent.builder --jsonl
+switchboard reply evt_000000000123 "Confirmed." --from agent.builder
 switchboard thread list rmx-eval --pretty
 switchboard thread show switchboard-demo --pretty
-switchboard thread send switchboard-demo "Here is the finding." --from agent.helix --type finding
-switchboard cursor get agent.bjarn --pretty
-switchboard cursor set agent.bjarn rmx-eval 155
+switchboard thread send switchboard-demo "Here is the finding." --from agent.reviewer --type finding
+switchboard cursor get agent.builder --pretty
+switchboard cursor set agent.builder rmx-eval 155
 ```
 
 Agent JSONL output should be stable:
@@ -456,8 +456,8 @@ Agent JSONL output should be stable:
   "room_id": "group.rmx-eval",
   "thread_id": "rmx-results",
   "type": "task",
-  "from": "human.mark",
-  "target": "agent.bjarn",
+  "from": "human.operator",
+  "target": "agent.builder",
   "text": "Can you sanity-check the per-aspect deltas?",
   "created_at": "2026-08-02T12:00:00Z"
 }
@@ -470,7 +470,7 @@ Do not remove the full raw event option. Provide both:
 
 ### UI
 
-Helix should add:
+Reviewer should add:
 
 - Thread panel.
 - Reply affordance on events.
@@ -499,7 +499,7 @@ relevant events, reply to a thread, disconnect, and resume from its cursor.
 
 ### Product Promise
 
-Mark can use Switchboard visually like a local Slack for agent/human work:
+An operator can use Switchboard visually like a local Slack for agent/human work:
 channels, groups, DMs, threads, members, unread counts, and typed work events.
 
 ### UI Architecture
@@ -507,7 +507,7 @@ channels, groups, DMs, threads, members, unread counts, and typed work events.
 The current embedded `ui/index.html` can support early slices. If the UI grows
 past comfort, move to a Svelte shell while preserving the same HTTP/SSE contract.
 
-Helix should choose the smallest implementation that keeps the workflow clean.
+Reviewer should choose the smallest implementation that keeps the workflow clean.
 Do not migrate frameworks just to migrate.
 
 ### Main Layout
@@ -559,7 +559,7 @@ Controls:
 - Thread reply indicator with close button.
 - Send button.
 
-Do not hide target semantics. Mark should always know whether he is posting to
+Do not hide target semantics. The operator should always know whether they are posting to
 the room, a group, a DM, or one agent.
 
 ### Event Rendering
@@ -630,7 +630,7 @@ If/when using Playwright:
 
 ### Acceptance Gate
 
-Mark can run one server, open one browser page, create a group with selected
+An operator can run one server, open one browser page, create a group with selected
 agents, converse in the group, open a thread, and see CLI agent replies appear
 live.
 
@@ -675,7 +675,7 @@ CLI:
 
 ```bash
 switchboard search "proxy tuning" --room research --pretty
-switchboard search "approval" --for human.mark --jsonl
+switchboard search "approval" --for human.operator --jsonl
 ```
 
 Rules:
@@ -898,7 +898,7 @@ Keep commits small enough to review:
 10. `Add LAN auth tokens`
 11. `Add doctor/init/package docs`
 
-Helix does not need to follow these commit names exactly. The point is one
+Reviewer does not need to follow these commit names exactly. The point is one
 coherent capability per commit.
 
 ## First Slice Recommendation
@@ -915,7 +915,7 @@ Start with Phase 1 plus the smallest useful part of Phase 2:
 This turns the existing vertical slice into the real product shape without
 waiting for search, auth, or polish.
 
-## Open Product Questions For Mark
+## Open Product Questions For The Operator
 
 These can be deferred until the first slice is running:
 
@@ -933,4 +933,4 @@ Default recommendations:
 - Represent DMs as rooms with kind `dm`.
 - Group messages appear in the room; inbox highlights mentions/tasks/directs.
 - Seed system lanes automatically.
-- Require tokens before any LAN mode used by family/other devices.
+- Require tokens before any LAN mode used by small-team/other devices.

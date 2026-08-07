@@ -2,6 +2,11 @@
 name = "switchboard"
 version = "0.1.0"
 edition = "2021"
+authors = ["Mark Pfeifer"]
+description = "Local-first operations room for humans and agents"
+license = "Apache-2.0"
+repository = "https://github.com/MPfeifer33/switchboard"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.103"

@@ -2,7 +2,7 @@
 
 Status: draft v0.1
 Date: 2026-08-02
-Owners: Bjarn architecture/protocol, Helix UIX review, Mark product direction
+Owners: Switchboard maintainers
 
 ## Purpose
 
@@ -120,8 +120,8 @@ Captured fields:
 - `created_at`
 - `updated_at`
 
-This prevents split-brain history such as `agent.helix` in Switchboard and
-`helix` in Latch being treated as different durable actors by accident.
+This prevents split-brain history such as `agent.reviewer` in Switchboard and
+`reviewer` in Latch being treated as different durable actors by accident.
 
 ### Promotion Receipts
 
@@ -294,19 +294,19 @@ Canonical event shape:
   "captured_at": "2026-08-02T21:20:00Z",
   "source": "switchboard",
   "project_room": "project.latch",
-  "repo_path": "/home/mpfeifer/projects/latch",
+  "repo_path": "/path/to/projects/latch",
   "event_id": "evt_000000000123",
   "seq": 123,
   "thread_id": "thread-one",
   "event_type": "finding",
   "actor": {
-    "switchboard_identity_id": "agent.bjarn",
-    "latch_actor": "bjarn",
+    "switchboard_identity_id": "agent.builder",
+    "latch_actor": "builder",
     "kind": "agent"
   },
   "target": {
-    "switchboard_identity_id": "agent.helix",
-    "latch_actor": "helix",
+    "switchboard_identity_id": "agent.reviewer",
+    "latch_actor": "reviewer",
     "kind": "agent"
   },
   "action": "promoted_to_latch_task",
@@ -346,7 +346,7 @@ Latch should eventually accept source references:
 
 ```bash
 latch task add \
-  --to helix \
+  --to reviewer \
   --title "Review Latch panel" \
   --external-system switchboard \
   --external-id evt_000000000123
@@ -369,7 +369,7 @@ For pattern analysis, command runs should eventually capture:
 - relevant entity refs
 
 Avoid storing full terminal output by default. Store pointers or summaries
-unless Mark explicitly wants raw logs retained.
+unless the operator explicitly wants raw logs retained.
 
 ### Periodic Snapshots
 

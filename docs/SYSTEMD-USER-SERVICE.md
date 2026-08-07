@@ -21,15 +21,15 @@ packaging/systemd/user/switchboard.service
 It runs:
 
 ```bash
-/home/mpfeifer/.local/bin/switchboard \
-  --db /home/mpfeifer/projects/switchboard/.switchboard/switchboard.sqlite \
+%h/.local/bin/switchboard \
+  --db %h/projects/switchboard/.switchboard/switchboard.sqlite \
   serve \
   --bind 127.0.0.1:7373
 ```
 
 Important choices:
 
-- `WorkingDirectory=/home/mpfeifer/projects/switchboard`
+- `WorkingDirectory=%h/projects/switchboard`
 - absolute installed binary path
 - absolute database path
 - fixed localhost bind
@@ -44,9 +44,9 @@ database from whatever directory the command was launched in.
 Build and install the binary first:
 
 ```bash
-cd /home/mpfeifer/projects/switchboard
+cd ~/projects/switchboard
 cargo build --release --offline
-install -m 755 target/release/switchboard /home/mpfeifer/.local/bin/switchboard
+install -m 755 target/release/switchboard ~/.local/bin/switchboard
 ```
 
 Install and start the user service:
@@ -106,7 +106,7 @@ The health response should report:
 {
   "status": "ok",
   "bind_mode": "local",
-  "db_path": "/home/mpfeifer/projects/switchboard/.switchboard/switchboard.sqlite"
+  "db_path": "/home/you/projects/switchboard/.switchboard/switchboard.sqlite"
 }
 ```
 
@@ -129,5 +129,5 @@ health check:
 
 ```bash
 systemctl --user restart switchboard
-/home/mpfeifer/projects/switchboard/scripts/suite-health.sh
+~/projects/switchboard/scripts/suite-health.sh
 ```

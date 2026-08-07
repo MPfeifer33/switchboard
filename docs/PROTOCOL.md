@@ -10,9 +10,9 @@
   "thread_id": "thr_01J...",
   "type": "chat",
   "sender": {
-    "id": "agent_bjarn",
+    "id": "agent.builder",
     "kind": "agent",
-    "display_name": "Bjarn"
+    "display_name": "Builder"
   },
   "target": {
     "kind": "room",
@@ -67,9 +67,9 @@ identities.
 
 ```json
 {
-  "id": "agent.bjarn",
+  "id": "agent.builder",
   "kind": "agent",
-  "display_name": "Bjarn",
+  "display_name": "Builder",
   "status": "available",
   "status_text": "research lane open",
   "last_seen_at": "2026-08-02T20:15:00Z",
@@ -149,22 +149,22 @@ later if bidirectional transport becomes worth the dependency and complexity.
 ```bash
 switchboard rooms
 switchboard identity list
-switchboard identity register agent.bjarn --kind agent --display Bjarn
-switchboard identity status agent.bjarn available --text "research lane open"
-switchboard whoami --from agent.bjarn
-switchboard project bind project.latch /home/mpfeifer/projects/latch --latch-bin /path/to/latch
-switchboard project actor-map project.latch agent.bjarn bjarn
-switchboard project context project.latch --for agent.bjarn
-switchboard prep project.latch --thread ui-pass --for agent.bjarn
-switchboard history summarize --project project.latch --thread ui-pass --for agent.bjarn
-switchboard history export --project project.latch --thread ui-pass --for agent.bjarn --format md
+switchboard identity register agent.builder --kind agent --display Builder
+switchboard identity status agent.builder available --text "research lane open"
+switchboard whoami --from agent.builder
+switchboard project bind project.latch /path/to/projects/latch --latch-bin /path/to/latch
+switchboard project actor-map project.latch agent.builder builder
+switchboard project context project.latch --for agent.builder
+switchboard prep project.latch --thread ui-pass --for agent.builder
+switchboard history summarize --project project.latch --thread ui-pass --for agent.builder
+switchboard history export --project project.latch --thread ui-pass --for agent.builder --format md
 switchboard send room_ops "hello"
-switchboard send a2a "Helix, please review this." --type task --to agent.helix --thread ui-pass
-switchboard latch promote evt_000000000123 --as task --to agent.helix --by agent.bjarn
+switchboard send a2a "Please review this." --type task --to agent.reviewer --thread ui-pass
+switchboard latch promote evt_000000000123 --as task --to agent.reviewer --by agent.builder
 switchboard latch promotions --room project.latch
 switchboard listen room_ops --after-seq 42
-switchboard watch a2a --for agent.bjarn
-switchboard events a2a --thread ui-pass --for agent.helix --pretty
+switchboard watch a2a --for agent.builder
+switchboard events a2a --thread ui-pass --for agent.reviewer --pretty
 switchboard export --thread thr_01J --format md
 ```
 
@@ -173,10 +173,10 @@ Transport is explicit when needed:
 ```bash
 switchboard --transport server watch a2a --after-seq 0
 switchboard --transport store watch a2a --after-seq 0
-switchboard --transport store watch a2a --thread ui-pass --for agent.bjarn
+switchboard --transport store watch a2a --thread ui-pass --for agent.builder
 switchboard --transport store --db .switchboard/switchboard.sqlite demo --room a2a-lab
-switchboard --transport store --db .switchboard/switchboard.sqlite project context project.latch --for agent.bjarn
-switchboard --transport store --db .switchboard/switchboard.sqlite latch promote evt_000000000123 --as hazard --by agent.bjarn
+switchboard --transport store --db .switchboard/switchboard.sqlite project context project.latch --for agent.builder
+switchboard --transport store --db .switchboard/switchboard.sqlite latch promote evt_000000000123 --as hazard --by agent.builder
 switchboard --transport store --db .switchboard/switchboard.sqlite history export --project project.latch --format json
 ```
 

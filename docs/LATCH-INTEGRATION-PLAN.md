@@ -2,7 +2,7 @@
 
 Status: implemented slice v0.2
 Date: 2026-08-02
-Owners: Bjarn architecture/protocol, Helix product/UIX, Mark product direction
+Owners: architecture/protocol, product/UIX, and operator product direction
 
 ## Purpose
 
@@ -19,10 +19,10 @@ The goal:
 > Switchboard project room show and create Latch coordination records while
 > keeping both tools standalone and usable from sandboxed agent lanes.
 
-Helix's product promise:
+Product promise:
 
 > A project room shows the live conversation and the repo's durable coordination
-> state side by side; agents or Mark can explicitly promote important chat into
+> state side by side; agents or operators can explicitly promote important chat into
 > Latch with provenance, and everyone can see what is durable versus merely
 > discussed.
 
@@ -55,7 +55,7 @@ The integration is an adapter, not a merger.
 
 - Switchboard remains standalone.
 - Latch remains standalone.
-- Neither project may require Meridian-Hillock, a daemon, or a specific agent
+- Neither project may require a specific agent runtime, a daemon, or a specific agent
   harness.
 - Every integration write must be explicit. No hidden conversion from chat into
   durable coordination state.
@@ -85,8 +85,8 @@ target/debug/switchboard \
   --transport store \
   --db /tmp/switchboard-latch-plan.sqlite \
   send planning "Latch integration planning ping" \
-  --from agent.bjarn \
-  --display Bjarn \
+  --from agent.builder \
+  --display Builder \
   --type finding \
   --pretty
 ```
@@ -102,7 +102,7 @@ target/debug/switchboard \
 ```bash
 target/debug/latch \
   --repo /tmp/latch-integration-plan \
-  --actor bjarn \
+  --actor builder \
   init \
   --format json
 ```
@@ -110,9 +110,9 @@ target/debug/latch \
 ```bash
 target/debug/latch \
   --repo /tmp/latch-integration-plan \
-  --actor bjarn \
+  --actor builder \
   context \
-  --for bjarn \
+  --for builder \
   --format json
 ```
 
@@ -189,9 +189,9 @@ Example:
 ```json
 {
   "room_id": "project.latch",
-  "repo_path": "/home/mpfeifer/projects/latch",
-  "latch_workspace": "/home/mpfeifer/projects/latch/.agent-workspace/workspace.sqlite",
-  "created_by": "human.mark",
+  "repo_path": "/path/to/projects/latch",
+  "latch_workspace": "/path/to/projects/latch/.agent-workspace/workspace.sqlite",
+  "created_by": "human.operator",
   "created_at": "2026-08-02T20:30:00Z"
 }
 ```
@@ -208,7 +208,7 @@ Switchboard events can refer to Latch entities using `meta.latch_ref`.
 {
   "meta": {
     "latch_ref": {
-      "repo_path": "/home/mpfeifer/projects/latch",
+      "repo_path": "/path/to/projects/latch",
       "entity_type": "task",
       "entity_id": "01K...",
       "event_id": "01K...",
@@ -250,8 +250,8 @@ latch_actor_mappings (
 
 Default behavior:
 
-- Prefer exact identity IDs for new work, such as `agent.bjarn`.
-- Tolerate short legacy actor names, such as `bjarn`, through mappings.
+- Prefer exact identity IDs for new work, such as `agent.builder`.
+- Tolerate short legacy actor names, such as `builder`, through mappings.
 - Never guess from `display_name`.
 - Show the actor being used before any Latch write.
 
@@ -326,7 +326,7 @@ When rendering linked Latch items in Switchboard:
 
 ### Promise
 
-Bjarn, Helix, Nix, and Mark can point to one document that says what the
+Builders, reviewers, researchers, and operators can point to one document that says what the
 integration is and is not.
 
 ### Work
@@ -345,17 +345,17 @@ serverless/sandboxed use.
 
 ### Promise
 
-In a Switchboard project room, Mark and agents can see the current Latch
+In a Switchboard project room, the operator and agents can see the current Latch
 coordination context for that repo without leaving the room.
 
-### Bjarn Work
+### Builder Work
 
 Add project binding primitives:
 
 ```bash
-switchboard project bind project.latch /home/mpfeifer/projects/latch
+switchboard project bind project.latch /path/to/projects/latch
 switchboard project list --pretty
-switchboard project context project.latch --for agent.bjarn --pretty
+switchboard project context project.latch --for agent.builder --pretty
 ```
 
 Implemented. `project bind` also accepts `--latch-bin` so sandboxed or dev
@@ -374,7 +374,7 @@ Server/API equivalent:
 ```text
 GET /projects
 POST /projects
-GET /projects/{room_id}/latch-context?for=agent.bjarn
+GET /projects/{room_id}/latch-context?for=agent.builder
 ```
 
 Implementation rule:
@@ -390,10 +390,10 @@ switchboard \
   --transport store \
   --db .switchboard/switchboard.sqlite \
   project context project.latch \
-  --for agent.bjarn
+  --for agent.builder
 ```
 
-### Helix Work
+### Reviewer Work
 
 UI should show a compact Latch panel in the project room right rail:
 
@@ -453,7 +453,7 @@ Switchboard event -> Latch record:
 switchboard latch promote evt_000000000123 \
   --room project.latch \
   --as task \
-  --to agent.helix \
+  --to agent.reviewer \
   --title "Review Latch panel UI"
 ```
 
@@ -484,7 +484,7 @@ Latch's global output `--format` remains unambiguous.
 
 ### UI Shape
 
-Helix should expose this as an explicit action on an event:
+Reviewer should expose this as an explicit action on an event:
 
 - "Create task"
 - "Record decision"
@@ -543,7 +543,7 @@ promotion instead of duplicating Latch state.
 
 ### Acceptance Gate
 
-Mark can turn a Switchboard event into a Latch task/hazard/decision with
+An operator can turn a Switchboard event into a Latch task/hazard/decision with
 confirmation, and a sandboxed agent can perform the same promotion from CLI.
 
 Implemented for CLI/store, server/API, and the first embedded UI shell.
@@ -630,7 +630,7 @@ durable coordination context from Latch using a sandbox-safe command sequence.
 ### CLI Shape
 
 ```bash
-switchboard prep project.latch --for agent.bjarn --pretty
+switchboard prep project.latch --for agent.builder --pretty
 ```
 
 Implemented. The command returns recent Switchboard room events plus Latch
@@ -642,14 +642,14 @@ Equivalent explicit steps:
 switchboard --transport store \
   --db .switchboard/switchboard.sqlite \
   events project.latch \
-  --for agent.bjarn \
+  --for agent.builder \
   --pretty
 ```
 
 ```bash
-latch --repo /home/mpfeifer/projects/latch \
+latch --repo /path/to/projects/latch \
   context \
-  --for agent.bjarn \
+  --for agent.builder \
   --format json
 ```
 
@@ -687,10 +687,10 @@ communication context and coordination context.
 
 ### Promise
 
-Mark can manage repo work from a Switchboard room without losing the difference
+An operator can manage repo work from a Switchboard room without losing the difference
 between conversation and durable coordination.
 
-### Helix UI Responsibilities
+### Reviewer UI Responsibilities
 
 Project room right rail:
 
@@ -729,7 +729,7 @@ Visual rules:
 - Hazards and contracts should have high visual salience. Claim renewals and
   ordinary status events should collapse by default.
 
-### Bjarn Responsibilities
+### Builder Responsibilities
 
 - Provide stable JSON shapes for the UI.
 - Keep CLI and API behavior equivalent.
@@ -738,7 +738,7 @@ Visual rules:
 
 ### Acceptance Gate
 
-Mark can open a project room, see Latch coordination state, and explicitly
+An operator can open a project room, see Latch coordination state, and explicitly
 promote a Switchboard event into Latch from the UI.
 
 ## Phase 6: Hardening, Packaging, And Cross-Agent Use
@@ -803,7 +803,7 @@ Build Phase 1 first:
 This gives immediate value without touching Latch internals and without solving
 promotion/idempotency yet.
 
-## Open Questions For Mark
+## Open Questions For The Operator
 
 - Should project room IDs use `project.<name>` by convention?
 - Should Switchboard store project bindings, or should bindings live in a small
@@ -811,7 +811,7 @@ promotion/idempotency yet.
 - Should promotions require human confirmation always, or can agents promote
   their own `finding`/`handoff` events?
 - Should Latch actor IDs match Switchboard identity IDs exactly
-  (`agent.bjarn`) or use short names (`bjarn`) with a mapping?
+  (`agent.builder`) or use short names (`builder`) with a mapping?
 - Should hazards promoted from Switchboard create `error` events or
   `finding` events with stronger visual treatment?
 

@@ -1,12 +1,12 @@
 [Unit]
 Description=Switchboard local operations room
-Documentation=file:/home/mpfeifer/projects/switchboard/README.md
+Documentation=file:%h/projects/switchboard/README.md
 After=default.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/mpfeifer/projects/switchboard
-ExecStart=/home/mpfeifer/.local/bin/switchboard --db /home/mpfeifer/projects/switchboard/.switchboard/switchboard.sqlite serve --bind 127.0.0.1:7373
+WorkingDirectory=%h/projects/switchboard
+ExecStart=%h/.local/bin/switchboard --db %h/projects/switchboard/.switchboard/switchboard.sqlite serve --bind 127.0.0.1:7373
 Restart=on-failure
 RestartSec=2
 

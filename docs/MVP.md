@@ -6,7 +6,7 @@ Build the smallest useful local operations room for humans and agents.
 
 ## User Promise
 
-Mark can run one local service, open one UI, and coordinate with agents through durable rooms and threads without losing context when a client disconnects.
+An operator can run one local service, open one UI, and coordinate with agents through durable rooms and threads without losing context when a client disconnects.
 
 ## MVP Scope
 
@@ -53,7 +53,7 @@ The CLI supports two transports:
 - `store` for direct SQLite operation when TCP is unavailable.
 
 `listen`, `watch`, and `events` support room, thread, cursor, and strict target
-filters so an agent can read an inbox like `a2a --for agent.bjarn`.
+filters so an agent can read an inbox like `a2a --for agent.builder`.
 
 ### UI
 
@@ -104,6 +104,6 @@ Pinned system lanes:
 - Voice.
 - Mobile polish.
 - Federation across sites.
-- Full Meridian-Hillock integration.
+- Full external agent runtime integration.
 - Advanced permissions.
 - End-to-end encryption.

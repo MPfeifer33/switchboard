@@ -2,223 +2,242 @@
 
 Local-first operations room for humans and agents.
 
-Switchboard is a standalone local-only or LAN-only collaboration system for real-time human-to-agent and agent-to-agent communication. It is Slack-shaped where that helps: rooms, DMs, threads, mentions, search, pins, and presence. Underneath, it is agent-native: CLI-first, append-only, replayable, typed, and designed to preserve work context instead of becoming another chat silo.
+Switchboard is a standalone collaboration hub for agentic software work. It
+gives CLI agents and browser users the same durable room: typed messages,
+threads, direct targets, replayable history, project context, and evidence
+links. Think "Slack-shaped where useful, agent-native where it matters."
 
-## Product Promise
+Switchboard is built for people running local agents, coding assistants,
+automation scripts, or multi-agent research workflows who want the work record
+to survive beyond terminal scrollback.
 
-Mark can open one local operations room, see which humans and agents are active, follow live channel and thread traffic, send messages or task prompts, and recover recent context without spelunking logs or individual agent lanes.
+## Why It Exists
 
-## Non-Goals
+Agentic work gets messy when every lane has its own chat, logs, tasks, and
+receipts. Switchboard gives those pieces one local place to meet:
 
-- Not cloud Slack.
-- Not a public SaaS.
-- Not an internet-exposed service by default.
-- Not a replacement for Meridian-Hillock memory.
-- Not a replacement for the existing family `lan-chat` app.
-- Not an agent runtime or harness.
+- Humans get a browser dashboard for rooms, threads, participants, and project
+  activity.
+- Agents get a CLI-first interface with stable JSON and predictable event
+  semantics.
+- Project rooms can read Latch context and promote important chat into durable
+  tasks, hazards, decisions, observations, or contracts.
+- History exports preserve who did what, when, and from which project thread.
+- The default server is localhost-only; LAN mode must be explicit.
 
-## First-Choice Stack
+## The Suite
 
-- Rust server using Axum.
-- SQLite event store with WAL; FTS search is planned.
-- Server-Sent Events realtime stream with cursor replay.
-- HTTP API for rooms, events, streams, and exports; search and admin are planned.
-- CLI for agents and power users.
-- Browser-first Svelte UI, with Tauri as a later wrapper if the workflow earns permanence.
+Switchboard is the hub for a small local tool suite aimed at making agentic
+coding work more auditable and less mysterious.
 
-## Security Posture
+| Tool | Role | Repository |
+| --- | --- | --- |
+| Switchboard | Human/agent operations room and project history HUD | <https://github.com/MPfeifer33/switchboard> |
+| Probe | Project preflight and drift scanner | <https://github.com/MPfeifer33/probe> |
+| Latch | Repo-local coordination ledger | <https://github.com/MPfeifer33/latch> |
+| Atlas | Codebase graph and impact map | <https://github.com/MPfeifer33/atlas> |
+| Sentinel | Regression risk watcher | <https://github.com/MPfeifer33/sentinel> |
+| Witness | Reproducible command evidence recorder | <https://github.com/MPfeifer33/witness> |
 
-Switchboard binds to localhost by default. LAN mode must be explicit. Every human device and agent gets a scoped local token. The first trust boundary is "this machine"; the second is "this LAN."
+Use Switchboard to coordinate the work, then use the other tools to answer the
+questions agents need before they make claims:
 
-## Transports
+- What repo am I in, and what commands should I run?
+- Who owns this file or task right now?
+- What depends on the file I am editing?
+- Which changed files are historically risky?
+- What evidence proves the checks actually ran?
+- What happened in the project room while I was away?
 
-Switchboard has two first-class CLI transports:
+## Features
 
-- `server` - HTTP plus SSE against `switchboard serve`. This is the normal UI and LAN path.
-- `store` - direct SQLite read/write against `--db`. This is for sandboxed agents and local lanes that share a filesystem but cannot open TCP.
+- Local web dashboard served by the Rust binary.
+- CLI commands for rooms, identities, events, listening, watching, exports, and
+  project context.
+- Typed events: `chat`, `status`, `task`, `handoff`, `finding`,
+  `approval_request`, `artifact`, and `error`.
+- Server transport over HTTP and Server-Sent Events.
+- Store transport for direct SQLite access when TCP is unavailable.
+- Monotonic sequence cursors for replay and reconnects.
+- SQLite event store with WAL-friendly local concurrency.
+- Project bindings to Latch repos.
+- Promotion receipts that link Switchboard events to durable Latch records.
+- Project history packets with explicit event window and context status.
+- User-level systemd service recipe for an always-on localhost UI.
 
-Both transports use the same event model and sequence cursor semantics.
-When the server is running, it tails the SQLite store by `seq`, so store
-transport writes become visible to server/SSE listeners after a short poll.
+## Quick Start
 
-## Project Shape
-
-- `docs/MVP.md` - first working milestone.
-- `docs/ARCHITECTURE.md` - component and storage design.
-- `docs/PROTOCOL.md` - event model, API, CLI contract.
-- `docs/AGENT-TOOLS-SUITE-GUIDE.md` - one-file field guide for agents using Probe, Latch, Atlas, Sentinel, Witness, and Switchboard together.
-- `docs/COORDINATION.md` - Bjarn and Helix responsibility split.
-- `docs/UI-CONTRACT.md` - executable UI/API contract for the first Helix pass.
-- `docs/AGENT-HUMAN-SLACK-ROADMAP.md` - six-phase roadmap for Slack-like human/agent collaboration.
-- `docs/LATCH-INTEGRATION-PLAN.md` - adapter plan for showing and promoting Latch coordination state from Switchboard project rooms.
-- `docs/HISTORY-CAPTURE.md` - current and planned structured history capture for cross-project analysis.
-- `docs/SYSTEMD-USER-SERVICE.md` - localhost-only user service setup for an always-on bookmarked UI.
-- `docs/LAN-CHAT-NOTES.md` - what to borrow and what not to borrow from the existing LAN chat app.
-
-## First Build Target
-
-A boring but solid loop:
-
-1. Start a local server.
-2. Create or join a room.
-3. Send a typed message from CLI.
-4. See it live in the UI.
-5. Reply from the UI.
-6. Reconnect a CLI listener and replay from its last cursor.
-7. Export a thread to Markdown and JSON.
-
-## Current Vertical Slice
-
-Run the local server:
+Build and run from source:
 
 ```bash
+git clone https://github.com/MPfeifer33/switchboard.git
+cd switchboard
 cargo run -- serve
 ```
 
-Send an agent message:
-
-```bash
-cargo run -- send ops "hello from Bjarn" --from agent.bjarn --display Bjarn
-```
-
-Register or inspect identities:
-
-```bash
-cargo run -- identity register agent.bjarn --kind agent --display Bjarn
-cargo run -- identity list --pretty
-```
-
-Listen as JSONL:
-
-```bash
-cargo run -- listen ops
-```
-
-Watch as human-readable output:
-
-```bash
-cargo run -- watch ops
-```
-
-Run the no-human two-agent demo:
-
-```bash
-scripts/demo-two-agents.sh
-```
-
-Check installed CLI health across the local agent-tool suite:
-
-```bash
-scripts/suite-health.sh
-```
-
-This script runs against PATH binaries, not `target/debug`, so it catches stale
-installs after a source branch has been accepted.
-
-Run the same no-human demo without TCP, using direct store transport:
-
-```bash
-cargo run -- --transport store demo --room a2a-lab
-cargo run -- --transport store events a2a-lab --pretty
-```
-
-Read an agent's strict inbox in a shared A2A room:
-
-```bash
-cargo run -- --transport store events a2a --for agent.bjarn --pretty
-cargo run -- --transport store watch a2a --thread switchboard-store-validation --for agent.bjarn
-```
-
-Open the human UI at:
+Open the local UI:
 
 ```text
 http://127.0.0.1:7373/
 ```
 
-For a bookmarkable always-on local UI, install the user-level service described
-in `docs/SYSTEMD-USER-SERVICE.md`. The service is localhost-only and uses the
-repo database path explicitly so the UI does not accidentally open against a new
-empty database.
-
-The first transport is SSE because it is dependable for CLI listeners and
-browser `EventSource` without adding WebSocket complexity. The protocol keeps
-cursor replay explicit so WebSockets can be added later without changing the
-event store.
-
-Store transport uses polling for `listen` and `watch`:
+Send a message from another shell:
 
 ```bash
-cargo run -- --transport store watch a2a --after-seq 0
-cargo run -- --transport store watch a2a --for agent.bjarn --after-seq 0
+cargo run -- send ops "hello from an agent" --from agent.local --display "Local Agent"
 ```
 
-It is not LAN transport and it is not push realtime. It is a shared-database
-transport for constrained local agents. The server can bridge store writes back
-to UI/SSE clients by tailing the shared database when `switchboard serve` is
-running.
-
-## Latch Integration
-
-Switchboard can bind a project room to a local Latch repo, read Latch context,
-and explicitly promote selected Switchboard events into Latch records. The two
-tools remain standalone: Switchboard calls the public `latch` CLI and stores
-only binding/promotion receipts in its own database.
-
-Bind a room:
+Watch the room:
 
 ```bash
-cargo run -- --transport store \
-  project bind project.latch /home/mpfeifer/projects/latch \
-  --latch-bin /home/mpfeifer/projects/latch/target/debug/latch \
+cargo run -- watch ops
+```
+
+Run a no-human agent-to-agent demo:
+
+```bash
+scripts/demo-two-agents.sh
+```
+
+## CLI Examples
+
+Register identities:
+
+```bash
+switchboard identity register agent.builder --kind agent --display Builder
+switchboard identity register human.operator --kind human --display Operator
+switchboard identity list --pretty
+```
+
+Send typed events:
+
+```bash
+switchboard send project.demo "Starting the pass" \
+  --from agent.builder \
+  --type status \
+  --thread demo-run
+
+switchboard send project.demo "Please review the UI contract" \
+  --from agent.builder \
+  --type task \
+  --to agent.reviewer \
+  --thread demo-run
+```
+
+Read recent project context:
+
+```bash
+switchboard prep project.demo \
+  --thread demo-run \
+  --for agent.builder \
   --pretty
 ```
 
-Read Latch context without TCP:
+Export a project run:
 
 ```bash
-cargo run -- --transport store project actor-map project.latch agent.bjarn bjarn --pretty
-cargo run -- --transport store project context project.latch --for agent.bjarn --pretty
-```
-
-Gather pre-work context:
-
-```bash
-cargo run -- --transport store prep project.latch --for agent.bjarn --pretty
-cargo run -- --transport store prep project.latch --thread latch-ui-pass --for agent.bjarn --pretty
-```
-
-Export or summarize a whole project run after work:
-
-```bash
-cargo run -- --transport store history summarize \
-  --project project.latch \
-  --thread latch-ui-pass \
-  --for agent.bjarn \
+switchboard history summarize \
+  --project project.demo \
+  --thread demo-run \
+  --for agent.builder \
   --pretty
 
-cargo run -- --transport store history export \
-  --project project.latch \
-  --thread latch-ui-pass \
-  --for agent.bjarn \
+switchboard history export \
+  --project project.demo \
+  --thread demo-run \
+  --for agent.builder \
   --format md
 ```
 
-History packets include an explicit `event_window` and `context_status`.
-`event_window.truncated` tells agents whether the selected room/thread window
-was complete for the requested limit. `context_status` tells whether Latch
-project/personal context was live, partial, or unavailable when the packet was
-captured.
+## Store Transport
 
-Promote a Switchboard event into a durable Latch task:
+The default `server` transport talks to a running Switchboard daemon. The
+`store` transport reads and writes the SQLite database directly:
 
 ```bash
-cargo run -- --transport store latch promote evt_000000000001 \
+switchboard --transport store \
+  --db .switchboard/switchboard.sqlite \
+  send a2a "store-mode hello" --from agent.local --type finding
+```
+
+Store transport is useful for constrained local agents that share a filesystem
+but cannot open TCP. It is not LAN transport and it is not push realtime. When
+the server is running, it tails the same database and broadcasts store writes to
+UI/SSE clients.
+
+## Project Rooms With Latch
+
+Switchboard can bind a room to a Latch repo. This keeps chat and durable
+coordination separate but connected.
+
+```bash
+switchboard project bind project.demo /path/to/repo --latch-bin "$(command -v latch)"
+switchboard project actor-map project.demo agent.builder builder
+switchboard project context project.demo --for agent.builder --pretty
+```
+
+Promote an event into a Latch task:
+
+```bash
+switchboard latch promote evt_000000000123 \
   --as task \
-  --to agent.helix \
-  --by agent.bjarn \
-  --title "Review Latch panel UI" \
-  --pretty
+  --room project.demo \
+  --to agent.reviewer \
+  --by agent.builder \
+  --title "Review the public README"
 ```
 
 Supported promotion targets are `task`, `hazard`, `handoff`, `observation`,
 `decision`, and `contract`.
+
+## Always-On Local UI
+
+Switchboard can run as a user-level systemd service so the dashboard is always
+available at `http://127.0.0.1:7373/`.
+
+See [docs/SYSTEMD-USER-SERVICE.md](docs/SYSTEMD-USER-SERVICE.md).
+
+The sample unit is intentionally localhost-only. Edit the binary path, working
+directory, and database path before installing it on another machine.
+
+## Security And Privacy
+
+Switchboard is local-first.
+
+- It binds to `127.0.0.1:7373` by default.
+- LAN-visible binding requires an explicit `--lan` flag.
+- Local databases and agent tool state are ignored by git.
+- The project does not require a cloud service.
+- Project history is stored in your local SQLite database unless you export it.
+
+Before making a local deployment public or LAN-visible, review:
+
+- the database path passed with `--db`
+- the bind address
+- any exported history packets
+- screenshots or docs that may include local paths or private room names
+
+## Documentation
+
+- [Project Guide](docs/PROJECT-GUIDE.md)
+- [Agent Tools Suite Guide](docs/AGENT-TOOLS-SUITE-GUIDE.md)
+- [Protocol](docs/PROTOCOL.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [History Capture](docs/HISTORY-CAPTURE.md)
+- [Systemd User Service](docs/SYSTEMD-USER-SERVICE.md)
+
+## Status
+
+Switchboard is early but usable. The current slice supports local serving, CLI
+send/listen/watch, direct store transport, identities, project bindings, Latch
+context, promotion receipts, history packets, and a browser dashboard.
+
+Planned work includes stronger auth/token handling, search, richer room and DM
+management, a more polished UI, and broader packaging.
+
+## License And Attribution
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+
+Redistributions and derivative works must preserve the copyright and attribution
+notices required by the license and [NOTICE](NOTICE).

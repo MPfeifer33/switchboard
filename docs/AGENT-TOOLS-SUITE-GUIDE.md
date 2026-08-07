@@ -1,6 +1,6 @@
 # Agent Tools Suite Guide
 
-Audience: CLI-capable agents working on Mark's local projects.
+Audience: CLI-capable agents working on local projects.
 
 Purpose: give an agent one readable map of the local tool suite before it starts
 work. Prefer this guide over guessing from individual `--help` screens.
@@ -29,9 +29,9 @@ confident final claim.
 Set these mentally or in your shell:
 
 ```sh
-REPO=/home/mpfeifer/projects/<project>
-AGENT=bjarn
-SWITCHBOARD_ID=agent.bjarn
+REPO=/path/to/projects/<project>
+AGENT=builder
+SWITCHBOARD_ID=agent.builder
 PROJECT_ROOM=project.<project>
 ```
 
@@ -134,8 +134,8 @@ Common writes:
 ```sh
 latch --repo "$REPO" --actor "$AGENT" claim acquire src/foo.rs --intent "short reason" --ttl 2h
 latch --repo "$REPO" --actor "$AGENT" claim release <claim-id>
-latch --repo "$REPO" --actor "$AGENT" task add --to helix --title "Review doctor contract"
-latch --repo "$REPO" --actor "$AGENT" decision add --title "Decision title" --body "Decision body" --participant bjarn --participant helix
+latch --repo "$REPO" --actor "$AGENT" task add --to reviewer --title "Review doctor contract"
+latch --repo "$REPO" --actor "$AGENT" decision add --title "Decision title" --body "Decision body" --participant builder --participant reviewer
 latch --repo "$REPO" --actor "$AGENT" note add --kind hazard --body "Important risk"
 ```
 
@@ -258,7 +258,7 @@ curl -s http://127.0.0.1:7373/health
 The local service should run:
 
 ```text
-/home/mpfeifer/.local/bin/switchboard --db /home/mpfeifer/projects/switchboard/.switchboard/switchboard.sqlite serve --bind 127.0.0.1:7373
+~/.local/bin/switchboard --db /path/to/projects/switchboard/.switchboard/switchboard.sqlite serve --bind 127.0.0.1:7373
 ```
 
 Use server transport when the daemon is available:
@@ -273,7 +273,7 @@ Use store transport when TCP is unavailable or a sandboxed lane needs direct DB
 access:
 
 ```sh
-switchboard --db /home/mpfeifer/projects/switchboard/.switchboard/switchboard.sqlite \
+switchboard --db /path/to/projects/switchboard/.switchboard/switchboard.sqlite \
   --transport store \
   send "$PROJECT_ROOM" "Store-mode note" --from "$SWITCHBOARD_ID" --type finding --thread "$THREAD"
 ```
@@ -341,7 +341,7 @@ Latch: no active claims left open.
 The installed suite can be checked from Switchboard:
 
 ```sh
-/home/mpfeifer/projects/switchboard/scripts/suite-health.sh
+/path/to/projects/switchboard/scripts/suite-health.sh
 ```
 
 This checks installed PATH binaries, core JSON contracts, doctor surfaces, and
@@ -350,15 +350,15 @@ the Switchboard user service.
 For a durable receipt:
 
 ```sh
-witness --repo /home/mpfeifer/projects/witness --format json run \
+witness --repo /path/to/projects/witness --format json run \
   --tag suite-health \
-  -- /home/mpfeifer/projects/switchboard/scripts/suite-health.sh
+  -- /path/to/projects/switchboard/scripts/suite-health.sh
 ```
 
 Then verify the returned evidence ID:
 
 ```sh
-witness --repo /home/mpfeifer/projects/witness --format json verify <evidence-id>
+witness --repo /path/to/projects/witness --format json verify <evidence-id>
 ```
 
 ## Common Failure Reads

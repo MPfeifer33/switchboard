@@ -136,7 +136,7 @@ identity's kind and id.
 
 ## Current Human UI
 
-The embedded UI at `ui/index.html` is a first shell, not the final Helix pass.
+The embedded UI at `ui/index.html` is a first shell, not the final Reviewer pass.
 
 It currently provides:
 
@@ -162,16 +162,16 @@ The UI receives:
   "ok": true,
   "project": {
     "room_id": "project.latch",
-    "repo_path": "/home/mpfeifer/projects/latch",
-    "latch_workspace": "/home/mpfeifer/projects/latch/.agent-workspace/workspace.sqlite",
-    "latch_bin": "/home/mpfeifer/projects/latch/target/debug/latch"
+    "repo_path": "/path/to/projects/latch",
+    "latch_workspace": "/path/to/projects/latch/.agent-workspace/workspace.sqlite",
+    "latch_bin": "/path/to/projects/latch/target/debug/latch"
   },
   "switchboard_identity": {
-    "id": "agent.bjarn"
+    "id": "agent.builder"
   },
   "actor": {
-    "switchboard_identity_id": "agent.bjarn",
-    "latch_actor": "agent.bjarn",
+    "switchboard_identity_id": "agent.builder",
+    "latch_actor": "agent.builder",
     "mapped": false
   },
   "fetched_at": "2026-08-02T20:30:00Z",
@@ -206,8 +206,8 @@ The UI sends:
   "source_event_id": "evt_000000000123",
   "room_id": "project.latch",
   "as": "task",
-  "created_by": "human.mark",
-  "target_actor": "agent.helix",
+  "created_by": "human.operator",
+  "target_actor": "agent.reviewer",
   "title": "Review Latch panel UI"
 }
 ```
@@ -231,5 +231,5 @@ Without the server:
 ```bash
 cargo run -- --transport store demo --room a2a-lab
 cargo run -- --transport store events a2a-lab --pretty
-cargo run -- --transport store watch a2a --thread switchboard-demo --for agent.bjarn
+cargo run -- --transport store watch a2a --thread switchboard-demo --for agent.builder
 ```

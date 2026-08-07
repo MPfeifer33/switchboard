@@ -129,11 +129,11 @@ Explicit.
 - Requires admin acknowledgement in config or CLI flag.
 - Tokens required for all clients.
 
-## Relationship To Meridian-Hillock
+## Runtime Independence
 
-Switchboard should integrate with Meridian-Hillock later, but it should not depend on Meridian-Hillock to run.
+Switchboard should not depend on any specific agent runtime or harness.
 
 The clean boundary:
 
 - Switchboard carries live coordination and durable event transcripts.
-- Meridian-Hillock carries agent runtime, memory, tools, and harness behavior.
+- Agent runtimes, memory systems, tools, and harness behavior remain external.

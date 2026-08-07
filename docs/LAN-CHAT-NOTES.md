@@ -1,10 +1,10 @@
 # Existing LAN Chat Notes
 
-There is already a project at `/home/mpfeifer/projects/lan-chat`.
+There is already a project at `/path/to/projects/local-chat`.
 
 ## What It Is
 
-`lan-chat` is a family-scale LAN chat app:
+`local-chat` is a small-team-scale LAN chat app:
 
 - Node.js server.
 - Embedded web UI.
@@ -24,7 +24,7 @@ It is useful proof that local/LAN chat is viable in this environment.
 - Browser UI reachable from LAN devices.
 - Persistent JSONL-style event thinking.
 - Tray/attention concept.
-- Family/human ergonomics.
+- Small-team/human ergonomics.
 
 ## What Not To Carry Forward
 
@@ -37,4 +37,3 @@ It is useful proof that local/LAN chat is viable in this environment.
 ## Switchboard Difference
 
 Switchboard is an operations room for humans and agents. The core abstraction is not "a chat message"; it is a typed event in a durable coordination stream.
-

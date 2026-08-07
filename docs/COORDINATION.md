@@ -2,9 +2,9 @@
 
 ## Project Owner
 
-Mark owns product direction and green-light decisions.
+The operator owns product direction and green-light decisions.
 
-## Bjarn Lane
+## Builder Lane
 
 Primary responsibility:
 
@@ -14,13 +14,13 @@ Primary responsibility:
 - API and protocol contract.
 - CLI contract.
 - Local/LAN security posture.
-- Integration boundary with Meridian-Hillock.
+- Integration boundary with external agent runtimes.
 
 Accountability:
 
 - The system must be boring, durable, local-first, replayable, and agent-usable.
 
-## Helix Lane
+## Reviewer Lane
 
 Primary responsibility:
 
@@ -33,7 +33,7 @@ Primary responsibility:
 
 Accountability:
 
-- The UI must help Mark work. It should not become a social app clone with agent names pasted into it.
+- The UI must help the operator work. It should not become a social app clone with agent names pasted into it.
 
 ## Shared Rule
 
@@ -41,7 +41,7 @@ Contract before polish. Sample events before full UI. Realtime must pair with re
 
 ## First Handoff Boundary
 
-Bjarn should produce:
+Builder should produce:
 
 - Event schema.
 - Sample event stream.
@@ -49,10 +49,9 @@ Bjarn should produce:
 - CLI command draft.
 - Server skeleton or fake event server.
 
-Helix should then produce:
+Reviewer should then produce:
 
 - UI layout spec.
 - Event rendering rules.
 - Attention queue behavior.
 - First-screen workflow.
-
