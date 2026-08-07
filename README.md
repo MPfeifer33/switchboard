@@ -184,6 +184,7 @@ Gather pre-work context:
 
 ```bash
 cargo run -- --transport store prep project.latch --for agent.bjarn --pretty
+cargo run -- --transport store prep project.latch --thread latch-ui-pass --for agent.bjarn --pretty
 ```
 
 Export or summarize a whole project run after work:

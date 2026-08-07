@@ -266,7 +266,7 @@ Use server transport when the daemon is available:
 ```sh
 switchboard send "$PROJECT_ROOM" "Starting pass" --from "$SWITCHBOARD_ID" --type status --thread "$THREAD"
 switchboard events "$PROJECT_ROOM" --thread "$THREAD" --pretty
-switchboard prep "$PROJECT_ROOM" --for "$SWITCHBOARD_ID" --actor "$AGENT" --pretty
+switchboard prep "$PROJECT_ROOM" --thread "$THREAD" --for "$SWITCHBOARD_ID" --actor "$AGENT" --pretty
 ```
 
 Use store transport when TCP is unavailable or a sandboxed lane needs direct DB
@@ -285,6 +285,10 @@ switchboard project bind "$PROJECT_ROOM" "$REPO" --latch-bin "$(command -v latch
 switchboard project actor-map "$PROJECT_ROOM" "$SWITCHBOARD_ID" "$AGENT"
 switchboard project context "$PROJECT_ROOM" --for "$SWITCHBOARD_ID" --pretty
 ```
+
+If a project binding has no explicit `--latch-bin`, Switchboard will warn that
+it is resolving Latch through `SWITCHBOARD_LATCH_BIN` or `PATH`. Prefer an
+explicit binary path for durable daemon/service use.
 
 Promote a useful event into Latch:
 

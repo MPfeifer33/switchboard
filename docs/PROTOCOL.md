@@ -155,7 +155,7 @@ switchboard whoami --from agent.bjarn
 switchboard project bind project.latch /home/mpfeifer/projects/latch --latch-bin /path/to/latch
 switchboard project actor-map project.latch agent.bjarn bjarn
 switchboard project context project.latch --for agent.bjarn
-switchboard prep project.latch --for agent.bjarn
+switchboard prep project.latch --thread ui-pass --for agent.bjarn
 switchboard history summarize --project project.latch --thread ui-pass --for agent.bjarn
 switchboard history export --project project.latch --thread ui-pass --for agent.bjarn --format md
 switchboard send room_ops "hello"

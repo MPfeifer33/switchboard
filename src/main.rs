@@ -195,6 +195,10 @@ enum Command {
         /// Bound project room id.
         project: String,
 
+        /// Optional thread id to narrow recent events to one run.
+        #[arg(long)]
+        thread: Option<String>,
+
         /// Switchboard identity to prepare context for.
         #[arg(long = "for", default_value = "agent.local")]
         for_id: String,
@@ -850,6 +854,7 @@ struct PrepResponse {
     ok: bool,
     project: ProjectBinding,
     actor: LatchActorResolution,
+    thread_id: Option<String>,
     events: Vec<SwitchEvent>,
     project_context: Value,
     personal_context: Value,
@@ -1072,6 +1077,7 @@ fn main() -> Result<()> {
         }
         Command::Prep {
             project,
+            thread,
             for_id,
             actor,
             limit,
@@ -1081,6 +1087,7 @@ fn main() -> Result<()> {
             &args.server,
             &args.db,
             project,
+            thread,
             for_id,
             actor,
             limit,
@@ -2201,7 +2208,7 @@ impl Store {
                 &actor.latch_actor,
             ],
         );
-        let mut warnings = Vec::new();
+        let mut warnings = project_binding_warnings(&project);
         if !actor.mapped && actor_override.is_none() {
             warnings.push(format!(
                 "no actor mapping for `{}`; using exact Latch actor `{}`",
@@ -2364,6 +2371,28 @@ impl Store {
             summary,
             events,
             promotions,
+            project_context: context.project_context,
+            personal_context: context.personal_context,
+            warnings: context.warnings,
+        })
+    }
+
+    fn project_prep(
+        &self,
+        room_id: &str,
+        thread_id: Option<&str>,
+        for_id: &str,
+        actor_override: Option<&str>,
+        limit: i64,
+    ) -> Result<PrepResponse> {
+        let context = self.project_latch_context(room_id, for_id, actor_override)?;
+        let events = self.list_events(Some(room_id), thread_id, None, None, 0, limit)?;
+        Ok(PrepResponse {
+            ok: true,
+            project: context.project,
+            actor: context.actor,
+            thread_id: thread_id.map(ToString::to_string),
+            events,
             project_context: context.project_context,
             personal_context: context.personal_context,
             warnings: context.warnings,
@@ -3316,6 +3345,22 @@ fn resolve_latch_bin(project: &ProjectBinding) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("latch"))
 }
 
+fn project_binding_warnings(project: &ProjectBinding) -> Vec<String> {
+    if project.latch_bin.is_none() {
+        vec![
+            "project binding has no explicit latch_bin; Switchboard will resolve Latch via SWITCHBOARD_LATCH_BIN or PATH".to_string(),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+fn warn_project_binding_if_needed(project: &ProjectBinding) {
+    for warning in project_binding_warnings(project) {
+        eprintln!("warning: {warning}");
+    }
+}
+
 fn run_latch_json<I, S>(project: &ProjectBinding, args: I) -> Result<Value>
 where
     I: IntoIterator<Item = S>,
@@ -4016,11 +4061,14 @@ fn cli_project_bind(
                 .send()?
                 .error_for_status()?
                 .json()?;
+            warn_project_binding_if_needed(&project);
             print_json(&project, pretty)
         }
         TransportMode::Store => {
             let store = Store::open(db_path)?;
-            print_json(&store.bind_project(req)?, pretty)
+            let project = store.bind_project(req)?;
+            warn_project_binding_if_needed(&project);
+            print_json(&project, pretty)
         }
     }
 }
@@ -4415,6 +4463,7 @@ fn cli_prep(
     server: &str,
     db_path: &FsPath,
     project: String,
+    thread: Option<String>,
     for_id: String,
     actor: Option<String>,
     limit: i64,
@@ -4442,6 +4491,11 @@ fn cli_prep(
                 url_encode(&project),
                 limit
             );
+            let mut events_url = events_url;
+            if let Some(thread) = &thread {
+                events_url.push_str("&thread_id=");
+                events_url.push_str(&url_encode(thread));
+            }
             let events: Vec<SwitchEvent> = reqwest::blocking::get(events_url)?
                 .error_for_status()?
                 .json()?;
@@ -4450,6 +4504,7 @@ fn cli_prep(
                     ok: true,
                     project: context.project,
                     actor: context.actor,
+                    thread_id: thread,
                     events,
                     project_context: context.project_context,
                     personal_context: context.personal_context,
@@ -4460,20 +4515,14 @@ fn cli_prep(
         }
         TransportMode::Store => {
             let store = Store::open(db_path)?;
-            let context = store.project_latch_context(&project, &for_id, actor.as_deref())?;
-            let events = store.list_events(Some(&project), None, None, None, 0, limit)?;
-            print_json(
-                &PrepResponse {
-                    ok: true,
-                    project: context.project,
-                    actor: context.actor,
-                    events,
-                    project_context: context.project_context,
-                    personal_context: context.personal_context,
-                    warnings: context.warnings,
-                },
-                pretty,
-            )
+            let response = store.project_prep(
+                &project,
+                thread.as_deref(),
+                &for_id,
+                actor.as_deref(),
+                limit,
+            )?;
+            print_json(&response, pretty)
         }
     }
 }
@@ -4979,6 +5028,56 @@ esac
         Ok(())
     }
 
+    #[test]
+    fn project_binding_warns_when_latch_bin_is_not_pinned() -> Result<()> {
+        let path = temp_db("project-binding-warning");
+        let repo = temp_repo("project-binding-warning-repo")?;
+        let store = Store::open(&path)?;
+
+        let project = store.bind_project(BindProjectRequest {
+            room_id: "project.switchboard".to_string(),
+            repo_path: repo.display().to_string(),
+            latch_bin: None,
+            created_by: Some("agent.bjarn".to_string()),
+        })?;
+
+        let warnings = project_binding_warnings(&project);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("no explicit latch_bin"));
+        assert!(warnings[0].contains("PATH"));
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir_all(repo);
+        Ok(())
+    }
+
+    #[test]
+    fn prep_accepts_thread_filter_arg() {
+        let args = Args::try_parse_from([
+            "switchboard",
+            "prep",
+            "project.switchboard",
+            "--thread",
+            "suite-dogfood",
+            "--for",
+            "agent.bjarn",
+        ])
+        .expect("parse prep --thread");
+
+        let Command::Prep {
+            project,
+            thread,
+            for_id,
+            ..
+        } = args.command
+        else {
+            panic!("expected prep command");
+        };
+        assert_eq!(project, "project.switchboard");
+        assert_eq!(thread.as_deref(), Some("suite-dogfood"));
+        assert_eq!(for_id, "agent.bjarn");
+    }
+
     #[cfg(unix)]
     #[test]
     fn project_context_uses_latch_public_cli() -> Result<()> {
@@ -5005,6 +5104,62 @@ esac
             context.personal_context["assigned_tasks"][0]["title"],
             "Review project panel"
         );
+
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(latch_bin);
+        let _ = fs::remove_dir_all(repo);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_prep_filters_events_by_thread() -> Result<()> {
+        let path = temp_db("project-prep-thread");
+        let repo = temp_repo("project-prep-thread-repo")?;
+        let latch_bin = fake_latch_bin("prep-thread")?;
+        let store = Store::open(&path)?;
+        store.bind_project(BindProjectRequest {
+            room_id: "project.switchboard".to_string(),
+            repo_path: repo.display().to_string(),
+            latch_bin: Some(latch_bin.display().to_string()),
+            created_by: Some("agent.bjarn".to_string()),
+        })?;
+        store.set_project_actor_mapping(
+            "project.switchboard",
+            SetActorMappingRequest {
+                switchboard_identity_id: "agent.bjarn".to_string(),
+                latch_actor: "bjarn".to_string(),
+            },
+        )?;
+        store.append_event(event_req(
+            "project.switchboard",
+            "wanted-thread",
+            "finding",
+            agent("agent.helix", "Helix"),
+            agent_target("agent.bjarn"),
+            "This belongs in prep.",
+        ))?;
+        store.append_event(event_req(
+            "project.switchboard",
+            "other-thread",
+            "finding",
+            agent("agent.helix", "Helix"),
+            agent_target("agent.bjarn"),
+            "This should stay out.",
+        ))?;
+
+        let prep = store.project_prep(
+            "project.switchboard",
+            Some("wanted-thread"),
+            "agent.bjarn",
+            None,
+            25,
+        )?;
+
+        assert_eq!(prep.thread_id.as_deref(), Some("wanted-thread"));
+        assert_eq!(prep.events.len(), 1);
+        assert_eq!(prep.events[0].thread_id.as_deref(), Some("wanted-thread"));
+        assert_eq!(prep.events[0].body["text"], "This belongs in prep.");
 
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(latch_bin);
