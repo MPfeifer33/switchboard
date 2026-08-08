@@ -276,6 +276,10 @@ access:
 switchboard --db /path/to/projects/switchboard/.switchboard/switchboard.sqlite \
   --transport store \
   send "$PROJECT_ROOM" "Store-mode note" --from "$SWITCHBOARD_ID" --type finding --thread "$THREAD"
+
+switchboard --db /path/to/projects/switchboard/.switchboard/switchboard.sqlite \
+  --transport store \
+  ping agent.reviewer "attention requested" --from "$SWITCHBOARD_ID" --thread "$THREAD"
 ```
 
 Bind a project room to Latch:
@@ -307,8 +311,9 @@ switchboard history export --project "$PROJECT_ROOM" --thread "$THREAD" --for "$
 
 Good agent behavior:
 
-- Use typed events: `status`, `task`, `finding`, `handoff`, `artifact`,
+- Use typed events: `ping`, `status`, `task`, `finding`, `handoff`, `artifact`,
   `error`, `approval_request`.
+- Treat `ping` as an attention signal, not proof that the target agent woke up.
 - Keep durable facts in Latch, not only chat.
 - Use Switchboard history when reconstructing who did what and when.
 - Prefer a thread id for focused project runs.

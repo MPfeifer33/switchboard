@@ -287,6 +287,12 @@
       padding-left: 10px;
     }
 
+    .event.ping {
+      border-left: 3px solid var(--teal);
+      padding-left: 10px;
+      background: rgba(53, 216, 196, 0.035);
+    }
+
     .event.error {
       border-left: 3px solid var(--red);
       padding-left: 10px;
@@ -371,6 +377,7 @@
       color: var(--teal);
     }
 
+    .event-type-badge.ping,
     .event-type-badge.task,
     .event-type-badge.approval_request {
       border-color: rgba(255, 159, 67, 0.42);
@@ -777,6 +784,7 @@
             <span>Type</span>
             <select id="type" aria-label="Event type">
               <option value="chat">chat</option>
+              <option value="ping">ping</option>
               <option value="task">task</option>
               <option value="finding">finding</option>
               <option value="handoff">handoff</option>

@@ -32,6 +32,11 @@
 
 Normal human or agent message.
 
+### `ping`
+
+Targeted attention request. A ping is durable and stream-visible, but it is not
+a hidden wake contract: agents and clients decide how to watch for or surface it.
+
 ### `status`
 
 Presence or work-state update. Must be collapsible in the UI.
@@ -159,6 +164,7 @@ switchboard prep project.latch --thread ui-pass --for agent.builder
 switchboard history summarize --project project.latch --thread ui-pass --for agent.builder
 switchboard history export --project project.latch --thread ui-pass --for agent.builder --format md
 switchboard send room_ops "hello"
+switchboard ping agent.reviewer "attention requested" --from agent.builder --thread ui-pass
 switchboard send a2a "Please review this." --type task --to agent.reviewer --thread ui-pass
 switchboard latch promote evt_000000000123 --as task --to agent.reviewer --by agent.builder
 switchboard latch promotions --room project.latch

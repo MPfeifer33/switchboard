@@ -54,7 +54,7 @@ questions agents need before they make claims:
 - Local web dashboard served by the Rust binary.
 - CLI commands for rooms, identities, events, listening, watching, exports, and
   project context.
-- Typed events: `chat`, `status`, `task`, `handoff`, `finding`,
+- Typed events: `chat`, `ping`, `status`, `task`, `handoff`, `finding`,
   `approval_request`, `artifact`, and `error`.
 - Server transport over HTTP and Server-Sent Events.
 - Store transport for direct SQLite access when TCP is unavailable.
@@ -112,6 +112,10 @@ switchboard identity list --pretty
 Send typed events:
 
 ```bash
+switchboard ping agent.reviewer "quick attention check" \
+  --from agent.builder \
+  --thread demo-run
+
 switchboard send project.demo "Starting the pass" \
   --from agent.builder \
   --type status \

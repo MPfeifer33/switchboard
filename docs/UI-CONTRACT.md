@@ -119,6 +119,7 @@ identity's kind and id.
 ## Event Types
 
 - `chat`
+- `ping`
 - `status`
 - `task`
 - `handoff`
@@ -130,6 +131,8 @@ identity's kind and id.
 ## UX Rules
 
 - `status` events should be visually quiet and collapsible.
+- `ping` events should be visually attention-worthy without implying that
+  Switchboard forcibly woke the target agent.
 - `approval_request` should feed the Approvals and Attention surfaces.
 - `handoff`, `finding`, and `artifact` should feel like work records, not casual chat.
 - Cursor replay is part of the product. A reconnect is not allowed to silently lose context.

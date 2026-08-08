@@ -36,6 +36,7 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLITE_OPEN_RETRIES: usize = 12;
 const EVENT_TYPES: &[&str] = &[
     "chat",
+    "ping",
     "status",
     "task",
     "handoff",
@@ -102,7 +103,7 @@ enum Command {
         #[arg(long, default_value = "agent")]
         kind: String,
 
-        /// Event type: chat, status, task, handoff, finding, approval_request, artifact, or error.
+        /// Event type: chat, ping, status, task, handoff, finding, approval_request, artifact, or error.
         #[arg(long = "type", default_value = "chat")]
         event_type: String,
 
@@ -113,6 +114,42 @@ enum Command {
         /// Optional agent target id. Defaults to the room.
         #[arg(long)]
         to: Option<String>,
+
+        /// Print human-readable output instead of JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Send a direct attention ping to an identity")]
+    Ping {
+        /// Target identity id, such as agent.builder.
+        target: String,
+
+        /// Optional ping text. If omitted, a small default ping is used.
+        text: Vec<String>,
+
+        /// Room that should carry the ping event.
+        #[arg(long, default_value = "attention")]
+        room: String,
+
+        /// Stable sender id.
+        #[arg(long = "from", default_value = "agent.local")]
+        from_id: String,
+
+        /// Human-readable sender name.
+        #[arg(long)]
+        display: Option<String>,
+
+        /// Sender kind override. Inferred from --from when omitted.
+        #[arg(long)]
+        kind: Option<String>,
+
+        /// Target kind for the ping.
+        #[arg(long, default_value = "agent")]
+        target_kind: String,
+
+        /// Optional thread id.
+        #[arg(long)]
+        thread: Option<String>,
 
         /// Print human-readable output instead of JSON.
         #[arg(long)]
@@ -1027,6 +1064,30 @@ fn main() -> Result<()> {
             event_type,
             thread,
             to,
+            pretty,
+        ),
+        Command::Ping {
+            target,
+            text,
+            room,
+            from_id,
+            display,
+            kind,
+            target_kind,
+            thread,
+            pretty,
+        } => cli_ping(
+            args.transport,
+            &args.server,
+            &args.db,
+            target,
+            text,
+            room,
+            from_id,
+            display,
+            kind,
+            target_kind,
+            thread,
             pretty,
         ),
         Command::Listen {
@@ -3656,6 +3717,38 @@ fn cli_send(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn cli_ping(
+    transport: TransportMode,
+    server: &str,
+    db_path: &FsPath,
+    target: String,
+    text_parts: Vec<String>,
+    room: String,
+    from_id: String,
+    display: Option<String>,
+    kind: Option<String>,
+    target_kind: String,
+    thread: Option<String>,
+    pretty: bool,
+) -> Result<()> {
+    let req = build_ping_request(
+        target,
+        text_parts,
+        room,
+        from_id,
+        display,
+        kind,
+        target_kind,
+        thread,
+    )?;
+    let event = match transport {
+        TransportMode::Server => send_event_server(server, req)?,
+        TransportMode::Store => send_event_store(db_path, req)?,
+    };
+    print_event(&event, pretty)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_event_request(
     room: String,
     text_parts: Vec<String>,
@@ -3689,6 +3782,50 @@ fn build_event_request(
         target: Some(target),
         body: Some(json!({ "text": text })),
         meta: Some(json!({ "client": "switchboard-cli" })),
+        text: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ping_request(
+    target: String,
+    text_parts: Vec<String>,
+    room: String,
+    from_id: String,
+    display: Option<String>,
+    kind: Option<String>,
+    target_kind: String,
+    thread: Option<String>,
+) -> Result<CreateEventRequest> {
+    validate_identity_kind(&target_kind)?;
+    let text = if text_parts.is_empty() && io::stdin().is_terminal() {
+        format!("Ping from {from_id}.")
+    } else {
+        read_text(text_parts)?
+    };
+    let display_name = display.unwrap_or_else(|| default_display_name(&from_id));
+    let kind = kind.unwrap_or_else(|| infer_identity_kind(&from_id).to_string());
+    Ok(CreateEventRequest {
+        room_id: room,
+        thread_id: thread,
+        event_type: Some("ping".to_string()),
+        sender: Some(SenderInfo {
+            id: from_id,
+            kind,
+            display_name,
+        }),
+        target: Some(TargetInfo {
+            kind: target_kind,
+            id: target,
+        }),
+        body: Some(json!({ "text": text })),
+        meta: Some(json!({
+            "client": "switchboard-cli",
+            "attention": true,
+            "ping": true,
+            "wake_contract": "none",
+            "delivery": "switchboard_event"
+        })),
         text: None,
     })
 }
@@ -5781,6 +5918,56 @@ esac
         let replay = store.list_events(Some("a2a-lab"), Some("store-thread"), None, None, 0, 10)?;
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].id, event.id);
+
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    #[test]
+    fn ping_helper_creates_targeted_attention_event() -> Result<()> {
+        let path = temp_db("ping-helper");
+        let req = build_ping_request(
+            "agent.helix".to_string(),
+            vec!["are you there?".to_string()],
+            "attention".to_string(),
+            "human.mark".to_string(),
+            Some("Mark".to_string()),
+            None,
+            "agent".to_string(),
+            Some("ping-thread".to_string()),
+        )?;
+
+        let event = send_event_store(&path, req)?;
+        assert_eq!(event.event_type, "ping");
+        assert_eq!(event.room_id, "attention");
+        assert_eq!(event.thread_id.as_deref(), Some("ping-thread"));
+        assert_eq!(event.sender.id, "human.mark");
+        assert_eq!(event.sender.kind, "human");
+        assert_eq!(event.target.kind, "agent");
+        assert_eq!(event.target.id, "agent.helix");
+        assert_eq!(
+            event.body.get("text").and_then(Value::as_str),
+            Some("are you there?")
+        );
+        assert_eq!(
+            event.meta.get("attention").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            event.meta.get("wake_contract").and_then(Value::as_str),
+            Some("none")
+        );
+
+        let inbox = Store::open(&path)?.list_events(
+            Some("attention"),
+            Some("ping-thread"),
+            Some("agent"),
+            Some("agent.helix"),
+            0,
+            10,
+        )?;
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].id, event.id);
 
         let _ = fs::remove_file(path);
         Ok(())
