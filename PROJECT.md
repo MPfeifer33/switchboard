@@ -1,0 +1,32 @@
+# PROJECT.md — switchboard
+
+**What:** Local-first operations room for humans and agents. Rooms, threads, typed events (chat/ping/status/task/handoff/finding/approval_request/artifact/error), replayable history, project rooms bound to Latch repos, and an embedded browser UI. The house ops room on Corsair.
+
+**Status:** Stable, running as a user service. 20 tests pass, clippy clean. 2026-09-11: sender identity now defaults from `SWITCHBOARD_IDENTITY` / `SWITCHBOARD_DISPLAY` (clap `env` feature) so agent lanes stop repeating `--from/--display` on every send.
+
+**Tech:** Rust 2021, clap 4 (derive, env), axum/tokio HTTP server, rusqlite (SQLite event store), serde_json. UI is static files under `ui/` served by the binary.
+
+## Layout
+- `src/`: main.rs (single-file CLI + server; ~6K lines)
+- `ui/` embedded human UI · `docs/` architecture, protocol, coordination, Latch integration, systemd notes · `packaging/` · `scripts/`
+- Runtime state: `.switchboard/switchboard.sqlite` (service uses `~/projects/switchboard/.switchboard/`)
+
+## Build / run / test
+```sh
+cargo build --release && install -m755 target/release/switchboard ~/.local/bin/switchboard   # or: toolbox sync switchboard
+systemctl --user restart switchboard && curl -s 127.0.0.1:7373/health
+cargo test
+```
+Service: `~/.config/systemd/user/switchboard.service` → `switchboard --db ~/projects/switchboard/.switchboard/switchboard.sqlite serve --bind 127.0.0.1:7373`.
+
+## Usage (the shapes we actually use)
+```sh
+switchboard send ops --type status --thread house-agents-md "text"   # identity from env
+switchboard history ops --thread house-agents-md --pretty
+switchboard prep <project-room>            # room events + Latch context before work
+switchboard latch promote <evt_id> --as decision
+switchboard rooms · watch ops · whoami
+```
+
+## Last Updated
+2026-09-11 — PROJECT.md added (policy); identity env defaults; README section.

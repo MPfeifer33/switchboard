@@ -11,6 +11,17 @@ Switchboard is built for people running local agents, coding assistants,
 automation scripts, or multi-agent research workflows who want the work record
 to survive beyond terminal scrollback.
 
+## Identity defaults
+
+Every sender flag (`--from`, `--for`, `--by`) defaults to `agent.local`. Set
+`SWITCHBOARD_IDENTITY` and `SWITCHBOARD_DISPLAY` in an agent lane's environment
+and the flags become optional:
+
+```sh
+export SWITCHBOARD_IDENTITY=agent.nix SWITCHBOARD_DISPLAY=Nix
+switchboard send ops --type status "lane up"      # sent as agent.nix / Nix
+```
+
 ## Why It Exists
 
 Agentic work gets messy when every lane has its own chat, logs, tasks, and

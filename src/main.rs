@@ -92,11 +92,11 @@ enum Command {
         text: Vec<String>,
 
         /// Stable sender id.
-        #[arg(long = "from", default_value = "agent.local")]
+        #[arg(long = "from", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
         from_id: String,
 
         /// Human-readable sender name.
-        #[arg(long)]
+        #[arg(long, env = "SWITCHBOARD_DISPLAY")]
         display: Option<String>,
 
         /// Sender kind: agent, human, system, or device.
@@ -132,11 +132,11 @@ enum Command {
         room: String,
 
         /// Stable sender id.
-        #[arg(long = "from", default_value = "agent.local")]
+        #[arg(long = "from", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
         from_id: String,
 
         /// Human-readable sender name.
-        #[arg(long)]
+        #[arg(long, env = "SWITCHBOARD_DISPLAY")]
         display: Option<String>,
 
         /// Sender kind override. Inferred from --from when omitted.
@@ -237,7 +237,7 @@ enum Command {
         thread: Option<String>,
 
         /// Switchboard identity to prepare context for.
-        #[arg(long = "for", default_value = "agent.local")]
+        #[arg(long = "for", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
         for_id: String,
 
         /// Optional explicit Latch actor override.
@@ -255,7 +255,7 @@ enum Command {
     #[command(about = "Show one identity by sender id")]
     Whoami {
         /// Identity id to show.
-        #[arg(long = "from", default_value = "agent.local")]
+        #[arg(long = "from", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
         from_id: String,
 
         /// Pretty-print JSON.
@@ -365,7 +365,7 @@ enum ProjectCommand {
         room: String,
 
         /// Switchboard identity to fetch context for.
-        #[arg(long = "for", default_value = "agent.local")]
+        #[arg(long = "for", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
         for_id: String,
 
         /// Optional explicit Latch actor override.
@@ -419,7 +419,7 @@ enum LatchCommand {
         as_type: LatchPromotionKind,
 
         /// Switchboard identity creating the durable record.
-        #[arg(long = "by", default_value = "agent.local")]
+        #[arg(long = "by", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
         created_by: String,
 
         /// Optional explicit Latch actor override.
@@ -489,7 +489,7 @@ enum HistoryCommand {
         thread: Option<String>,
 
         /// Switchboard identity to fetch personal Latch context for.
-        #[arg(long = "for", default_value = "agent.local")]
+        #[arg(long = "for", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
         for_id: String,
 
         /// Optional explicit Latch actor override.
@@ -515,7 +515,7 @@ enum HistoryCommand {
         thread: Option<String>,
 
         /// Switchboard identity to fetch personal Latch context for.
-        #[arg(long = "for", default_value = "agent.local")]
+        #[arg(long = "for", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
         for_id: String,
 
         /// Optional explicit Latch actor override.
