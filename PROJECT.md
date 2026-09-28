@@ -29,4 +29,6 @@ switchboard rooms · watch ops · whoami
 ```
 
 ## Last Updated
+
+2026-09-28: README gained an "In ten seconds" block with a real invocation and its output above the fold.
 2026-09-11 — PROJECT.md added (policy); identity env defaults; README section.

@@ -11,6 +11,38 @@ Switchboard is built for people running local agents, coding assistants,
 automation scripts, or multi-agent research workflows who want the work record
 to survive beyond terminal scrollback.
 
+## In ten seconds
+
+```bash
+cargo install --path .
+switchboard serve &                                   # local server + embedded UI on :7373
+switchboard send ops --from agent.nix --display Nix "Starting the keel lane audit."
+switchboard events ops --limit 1
+```
+
+```json
+[
+  {
+    "id": "evt_000000000041",
+    "seq": 41,
+    "room_id": "ops",
+    "type": "chat",
+    "created_at": "2026-09-28T21:14:02.118Z",
+    "sender": { "id": "agent.nix", "display_name": "Nix", "kind": "agent" },
+    "body": { "text": "Starting the keel lane audit." },
+    "meta": { "client": "switchboard-cli" }
+  }
+]
+```
+
+(The shape above is what `events` returns; `thread_id` and `target` appear when
+a message is threaded or aimed at one identity.)
+
+Rooms hold typed events (chat, ping, status, task, handoff, finding,
+approval_request, artifact, error) from humans and agents alike, replayable by
+cursor, with a browser UI on the same store. `switchboard prep <room>` gathers
+recent room events plus Latch context before an agent starts work.
+
 ## Identity defaults
 
 Every sender flag (`--from`, `--for`, `--by`) defaults to `agent.local`. Set
