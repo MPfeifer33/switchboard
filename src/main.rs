@@ -29,8 +29,11 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+mod brief;
 mod discovery;
 mod receipt;
+mod scope;
+mod tasks;
 mod wake;
 
 const DEFAULT_BIND: &str = "127.0.0.1:7373";
@@ -77,6 +80,17 @@ enum TransportMode {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Read a compact thread summary with task revisions and evidence IDs.
+    Brief {
+        #[command(flatten)]
+        query: brief::BriefQuery,
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// Review advisory scope records. Issue and revoke locally via store only.
+    Scope(scope::Commands),
+    /// Assign work, track progress and release dependency handoffs.
+    Task(tasks::Commands),
     #[command(about = "Run the local Switchboard server and embedded human UI")]
     Serve {
         /// Address to bind. Non-local addresses require --lan.
@@ -1173,6 +1187,11 @@ fn main() -> Result<()> {
         Command::Reachable { query, pretty } => {
             query.run(args.transport, &args.server, &args.db, pretty)
         }
+        Command::Task(command) => tasks::run(command, args.transport, &args.server, &args.db),
+        Command::Scope(command) => scope::run(command, args.transport, &args.server, &args.db),
+        Command::Brief { query, pretty } => {
+            query.run(args.transport, &args.server, &args.db, pretty)
+        }
         Command::Wake(wake) => wake.run(args.transport, &args.server, &args.db),
         Command::Listen {
             room,
@@ -1296,8 +1315,30 @@ async fn serve(bind: String, db_path: PathBuf, lan: bool) -> Result<()> {
     tokio::spawn(poll_store_for_broadcasts(state.clone(), latest_seq));
 
     let app = Router::new()
+        .merge(scope::routes())
+        .merge(tasks::routes())
         .route("/", get(ui_index))
+        .route(
+            "/work.css",
+            get(|| async {
+                (
+                    [("content-type", "text/css; charset=utf-8")],
+                    include_str!("../ui/work.css"),
+                )
+            }),
+        )
+        .route(
+            "/work.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../ui/work.js"),
+                )
+            }),
+        )
         .route("/health", get(health))
+        .route("/brief", get(brief::get))
+        .route("/board", get(brief::board))
         .route("/rooms", get(list_rooms).post(create_room))
         .route("/identities", get(list_identities).post(create_identity))
         .route("/identities/{id}", get(get_identity).patch(update_identity))
@@ -2574,6 +2615,13 @@ impl Store {
     }
 
     fn append_event(&self, req: CreateEventRequest) -> Result<SwitchEvent> {
+        if let Some(meta) = &req.meta {
+            for key in ["task_v1", "scope_v1"] {
+                if meta.get(key).is_some() {
+                    return Err(anyhow!("meta.{key} is reserved for managed records"));
+                }
+            }
+        }
         if req.meta.as_ref().is_some_and(receipt::has_marker) {
             return Err(anyhow!(
                 "meta.seen_event_id is reserved for the seen endpoint"
@@ -5147,6 +5195,20 @@ esac
             status_text: None,
             metadata: Some(json!({ "test": true })),
         }
+    }
+
+    #[test]
+    fn raw_events_cannot_create_managed_state() -> Result<()> {
+        let store = Store::open(FsPath::new(":memory:"))?;
+        for field in ["task_v1", "scope_v1"] {
+            let request = serde_json::from_value(json!({
+                "room_id": "demo", "thread_id": "pr", "type": "task",
+                "text": "untrusted", "meta": { (field): null }
+            }))?;
+            assert!(store.append_event(request).is_err(), "accepted {field}");
+        }
+        assert_eq!(store.latest_seq()?, 0);
+        Ok(())
     }
 
     #[test]

@@ -734,6 +734,7 @@
       }
     }
   </style>
+  <link rel="stylesheet" href="/work.css">
 </head>
 <body>
   <div class="app">
@@ -766,10 +767,26 @@
           <div class="sub" id="room-sub">Live local event stream</div>
         </div>
         <div class="topbar-actions">
+          <div class="views" role="group" aria-label="Room view">
+            <button type="button" id="view-feed" aria-pressed="true">Feed</button>
+            <button type="button" id="view-work" aria-pressed="false">Work</button>
+          </div>
           <div class="status-pill" id="latest">seq 0</div>
         </div>
       </header>
 
+      <section id="work" aria-label="Room work" hidden>
+        <div class="work-heading">
+          <h2>Room overview</h2>
+          <button type="button" id="work-refresh">Refresh</button>
+        </div>
+        <div class="work-filters">
+          <select id="work-thread" aria-label="Filter by thread"></select>
+          <select id="work-owner" aria-label="Filter by owner"></select>
+        </div>
+        <p id="work-message" role="status"></p>
+        <div id="work-content"></div>
+      </section>
       <section class="feed" id="feed">
         <div class="empty empty-panel">Waiting for Switchboard events.</div>
       </section>
@@ -844,6 +861,7 @@
     </aside>
   </div>
 
+  <script src="/work.js"></script>
   <script>
     const feed = document.getElementById('feed');
     const latest = document.getElementById('latest');
@@ -883,6 +901,7 @@
 
     function connect() {
       if (source) source.close();
+      workView.openRoom(room);
       feed.innerHTML = '<div class="empty empty-panel">Waiting for Switchboard events.</div>';
       seen = new Set();
       count = 0;
@@ -898,6 +917,10 @@
       source = new EventSource(`/stream?room_id=${encodeURIComponent(room)}&after_seq=0`);
       source.addEventListener('switchboard.event', (msg) => {
         const event = JSON.parse(msg.data);
+        if (event.room_id !== room) return;
+        if (event.meta?.task_v1 || event.meta?.scope_v1 || event.type === 'approval_request') {
+          workView.changed();
+        }
         render(event);
       });
       source.onerror = () => {

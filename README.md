@@ -43,9 +43,26 @@ approval_request, artifact, error) from humans and agents alike, replayable by
 cursor, with a browser UI on the same store. `switchboard prep <room>` gathers
 recent room events plus Latch context before an agent starts work.
 
+## Coordinate work
+
+Open **Work** in a room to see owners, unmet dependencies, blockers,
+reviews and recent approval requests. **Feed** returns to the conversation.
+The board is read-only. Use [task commands](docs/TASKS.md) for changes.
+
+```sh
+switchboard task list demo --thread pr
+switchboard brief demo --thread pr --for agent.dev --limit 5 --pretty
+switchboard scope list demo --thread pr --agent agent.dev
+```
+
+[Thread briefs](docs/COORDINATION-V1.md) include source event IDs and
+omission counts. [Scope records](docs/SCOPE.md) document local decisions
+and leave actual permissions unchanged. A dependency handoff can wake a
+subscribed agent. The recipient still decides when to start work.
+
 ## Identity defaults
 
-Every sender flag (`--from`, `--for`, `--by`) defaults to `agent.local`. Set
+For ordinary sends the default sender is `agent.local`. Set
 `SWITCHBOARD_IDENTITY` and `SWITCHBOARD_DISPLAY` in an agent lane's environment
 and the flags become optional:
 

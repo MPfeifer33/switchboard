@@ -8,6 +8,7 @@
 
 ## Layout
 - `src/`: main.rs (CLI + server), wake.rs (receiver delivery and recovery), receipt.rs (explicit seen reports), discovery.rs (receiver leases and lookup)
+- `src/tasks.rs` (task revisions and handoffs), `src/scope.rs` (operator records), `src/brief.rs` (briefs and room snapshots)
 - `adapters/` optional Node and Pi integrations · `tests/` CLI and adapter checks
 - `ui/` embedded human UI · `docs/` architecture, protocol, coordination, Latch integration, systemd notes · `packaging/` · `scripts/`
 - Runtime state: `.switchboard/switchboard.sqlite` (service uses `~/projects/switchboard/.switchboard/`)
@@ -28,6 +29,26 @@ switchboard prep <project-room>            # room events + Latch context before 
 switchboard latch promote <evt_id> --as decision
 switchboard rooms · watch ops · whoami
 ```
+
+## Coordination v1
+
+2026-12-29 — [Coordination guide](docs/COORDINATION-V1.md). A live
+discovery trial showed all three receivers on both transports. Both peers
+returned findings, one after a resume warning in an active session.
+Cold resume remains unverified.
+
+Tasks and scoped decisions use the existing event ledger. A revision check
+protects task updates. The final prerequisite and dependent notifications
+commit atomically. The compact brief and the read-only Work view present
+snapshots. Treat identity and scope as advisory. There is no new permission
+enforcement or automatic task execution. The projections replay history,
+so measure performance before using very large rooms.
+
+Verified with 71 Rust tests including the real-time expiry case, 7 adapter
+tests, strict Clippy, formatting and Chromium desktop/mobile checks. Run
+`node scripts/check-work-ui.mjs` after `cargo build` with Playwright and
+Chromium available. The script uses an isolated server and temporary store.
+Keep writers and the server on the same version for reserved event metadata.
 
 ## Receiver discovery v1
 
