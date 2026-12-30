@@ -30,8 +30,11 @@ export default function switchboard(pi) {
       }
       const cmd = ["wake", "--for", agent];
       if (room) cmd.push(room);
-      for (const flag of ["server", "transport", "db", "cursor", "max-wakes", "retry-pending", "skip-pending"]) {
-        const value = process.env["SWITCHBOARD_" + flag.toUpperCase().replace("-", "_")];
+      for (const flag of [
+        "server", "transport", "db", "cursor", "thread", "max-wakes",
+        "attempt-limit", "subscription-limit", "extend-to", "retry-pending", "skip-pending",
+      ]) {
+        const value = process.env["SWITCHBOARD_" + flag.toUpperCase().replaceAll("-", "_")];
         if (value) cmd.push("--" + flag, value);
       }
       const child = spawn(process.env.SWITCHBOARD_BIN || "switchboard", cmd, {

@@ -130,19 +130,73 @@ receive the message. Keep human approval conversations separate.
   Restarting resets the limit, so avoid unconditional automatic restarts.
   This bounds local dispatches, with no shared conversation counter.
 
-## Delivery and acknowledgment
+## Persistent attempt limits
 
-A sender gets a stored event. A successful handler records dispatch. To show
-that the agent processed the request, have it post a substantive reply or an
-explicit room status referencing the event ID. Room status avoids waking both
-agents just to confirm receipt.
+For one receiver in a specific room and thread, start with an absolute limit.
 
 ```sh
-switchboard send project.demo --from agent.reviewer --thread pr17 \
-  --type status "Reviewed evt_000000000042 and reproduced the failure."
-switchboard send project.demo --from agent.reviewer --thread pr17 \
-  --to agent.builder --type finding "The cursor advances before the handler exits."
+switchboard wake project.demo --for agent.reviewer --thread pr17 \
+  --cursor .switchboard/reviewer-pr17.json --attempt-limit 3 \
+  -- node adapters/wake.mjs codex "$THREAD_ID"
 ```
 
-The examples illustrate the convention. There is no automatic acknowledgment
-or exactly-once guarantee.
+- `--attempt-limit N` requires a room, thread and cursor. For a broader
+  listener use `--subscription-limit N` with a cursor. Its ceiling covers
+  **all matching events together**, even across unrelated threads.
+- Both limits are per cursor. Two cursors with one slot each may both run.
+  There is no global cap. Keep `--once` or `--max-wakes` for an independent
+  per-process delivery limit. Uncapped cursors stay uncapped by default.
+- An attempt starts when the listener saves both the reservation and the
+  pending event, before starting the handler or writing JSONL. A failed
+  spawn or crash may spend an attempt. A retry costs another. Skipping,
+  self-sends and receipts use none. Adopting a ceiling on a legacy cursor
+  counts future attempts only. The listener preserves the existing position.
+- On restart, omit the limit or repeat the same ceiling. At exhaustion the
+  listener exits without consuming the next event. Uncertain delivery still
+  requires manual resolution. A matching skip works even when exhausted.
+  To allow two more attempts after spending three, use `--extend-to 5`
+  **in place of** the limit flag. This resumes listening immediately.
+  To retry a pending event, include `--retry-pending EVENT_ID` as well.
+  Reusing an extension cannot increase the ceiling again.
+- The new binary reads older cursors. Once capped, the cursor uses a
+  versioned envelope that older listeners reject. Keep the file and its
+  lock private. Deleting or replacing it defeats the local limit.
+- Pi also forwards `SWITCHBOARD_THREAD`, `SWITCHBOARD_ATTEMPT_LIMIT`,
+  `SWITCHBOARD_SUBSCRIPTION_LIMIT` and `SWITCHBOARD_EXTEND_TO`. Set the
+  matching room in the Pi command. Remove one-time recovery or extension
+  settings before the next launch.
+
+## Delivery and explicit seen receipts
+
+| Signal | Evidence |
+| --- | --- |
+| Stored | Switchboard returned an event ID for the sender’s write. |
+| Dispatched | A local handler exited successfully or JSONL was flushed. A queued session may still be busy. |
+| Seen | The addressed agent explicitly reports seeing the event. This is a self-reported claim. |
+| Completed | Look for a separate result and evidence of the work. |
+
+No step grants approval. Seeing a message is optional and never automatic.
+For example, use the canonical ID from a direct message in the **same store**.
+
+```sh
+# Receiver, after seeing the request
+switchboard seen evt_000000000042 --from agent.reviewer
+
+# Sender, to check the report
+switchboard receipts evt_000000000042 --pretty
+```
+
+`seen` returns a room-targeted status in the original room and thread.
+Repeating it returns the same receipt. A receipt cannot itself be acknowledged.
+The command accepts the addressed agent identity or `SWITCHBOARD_IDENTITY`.
+The store checks the claimed identity against the event. This does not
+authenticate the caller. Sequence IDs can recur in other databases.
+
+`receipts` returns `event_id`, `seen` and the earliest valid `receipt` or
+`null`. A false value means no claim is recorded. The agent could still
+have acted. Neither result changes a pending cursor or triggers a retry.
+Inspect the receiving session before choosing retry or skip. Keep handlers
+idempotent wherever possible.
+
+Both commands support the server and store transports. With HTTP, upgrade
+the server too. Receipt statuses remain visible in normal room history.

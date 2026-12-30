@@ -43,6 +43,16 @@ opt into delivery of all directly targeted events, including pings, with
 
 Presence or work-state update. Must be collapsible in the UI.
 
+An explicit seen receipt is a status targeting the original room with the
+same thread (including no thread). The store sets `meta.seen_event_id` to
+the canonical ID of an earlier direct event in that store. Only the addressed
+agent may claim it. IDs are self-reported. Ordinary event creation rejects
+that reserved field. Wake ignores historical direct events carrying the
+marker. Raw history remains append-only. The receipt query returns the
+first valid claim, collapsing historical duplicates. Receipts cannot
+acknowledge other receipts, settle dispatch, signal completion or grant
+permission.
+
 ### `task`
 
 Actionable request to an agent, group, or room.
@@ -140,6 +150,8 @@ later if bidirectional transport becomes worth the dependency and complexity.
 - `POST /latch/promotions`
 - `GET /events?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...&limit=...`
 - `POST /events`
+- `POST /events/{event_id}/seen` with `{"from":"agent.reviewer"}` returns the existing or newly stored status event.
+- `GET /events/{event_id}/seen` returns `{"event_id":"evt_000000000042","seen":false,"receipt":null}` or the same shape with `seen: true` and a receipt event.
 - `GET /stream?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...`
 - `GET /export/thread/{thread_id}/md`
 - `GET /export/thread/{thread_id}/json`

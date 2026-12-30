@@ -29,6 +29,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+mod receipt;
 mod wake;
 
 const DEFAULT_BIND: &str = "127.0.0.1:7373";
@@ -162,6 +163,21 @@ enum Command {
         thread: Option<String>,
 
         /// Print human-readable output instead of JSON.
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Report that the addressed agent has seen a direct event")]
+    Seen {
+        event_id: String,
+        /// Must match the original agent target.
+        #[arg(long = "from", env = "SWITCHBOARD_IDENTITY")]
+        from_id: String,
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Check the first reported seen receipt for a direct event")]
+    Receipts {
+        event_id: String,
         #[arg(long)]
         pretty: bool,
     },
@@ -1126,6 +1142,26 @@ fn main() -> Result<()> {
             thread,
             pretty,
         ),
+        Command::Seen {
+            event_id,
+            from_id,
+            pretty,
+        } => receipt::cli(
+            args.transport,
+            &args.server,
+            &args.db,
+            &event_id,
+            Some(from_id),
+            pretty,
+        ),
+        Command::Receipts { event_id, pretty } => receipt::cli(
+            args.transport,
+            &args.server,
+            &args.db,
+            &event_id,
+            None,
+            pretty,
+        ),
         Command::Wake(wake) => wake.run(args.transport, &args.server, &args.db),
         Command::Listen {
             room,
@@ -1274,6 +1310,10 @@ async fn serve(bind: String, db_path: PathBuf, lan: bool) -> Result<()> {
             get(list_latch_promotions).post(promote_latch),
         )
         .route("/events", get(list_events).post(create_event))
+        .route(
+            "/events/{event_id}/seen",
+            get(receipt::get).post(receipt::post),
+        )
         .route("/stream", get(stream_events))
         .route("/export/thread/{thread_id}/md", get(export_thread_md))
         .route("/export/thread/{thread_id}/json", get(export_thread_json))
@@ -2520,6 +2560,15 @@ impl Store {
     }
 
     fn append_event(&self, req: CreateEventRequest) -> Result<SwitchEvent> {
+        if req.meta.as_ref().is_some_and(receipt::has_marker) {
+            return Err(anyhow!(
+                "meta.seen_event_id is reserved for the seen endpoint"
+            ));
+        }
+        self.insert_event(req)
+    }
+
+    fn insert_event(&self, req: CreateEventRequest) -> Result<SwitchEvent> {
         validate_id(&req.room_id, "room id")?;
         if let Some(thread_id) = &req.thread_id {
             validate_id(thread_id, "thread id")?;

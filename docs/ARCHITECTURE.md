@@ -106,7 +106,15 @@ directly and waits 250 ms between empty reads.
 
 The server never chooses or executes a wake handler. The optional adapters
 are separate from the binary. Dispatch state lives in receiver-owned files
-so the event schema, room history and sender API remain unchanged.
+so no server process can spend or extend a receiver’s local budget.
+When capped, a versioned cursor reserves an attempt in the same write as
+the pending sequence. The receiver requires explicit resolution after
+uncertain handoff. Local limits cannot enforce a shared ceiling.
+
+The explicit seen operation is separate from delivery. It uses the same
+SQLite transaction for an HTTP or direct-store request, checks the
+original direct target and appends a room status only if no valid earlier
+claim exists. No schema migration or automatic acknowledgment is required.
 
 ## Store Transport
 

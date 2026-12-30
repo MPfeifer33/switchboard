@@ -22,10 +22,14 @@ impl Sandbox {
 
     fn cli(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_switchboard"));
+        cmd.args(["--transport", "store"]);
+        self.configure(cmd, args)
+    }
+
+    fn configure(&self, mut cmd: Command, args: &[&str]) -> Command {
         cmd.current_dir(&self.0)
             .env("SWITCHBOARD_IDENTITY", "agent.b")
             .env_remove("SWITCHBOARD_DISPLAY")
-            .args(["--transport", "store"])
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -213,19 +217,16 @@ fn uncertain_handler_requires_explicit_resolution_by_id() {
     );
 }
 
-#[test]
-fn server_delivers_a_store_write_to_a_waiting_agent() {
-    use std::net::TcpListener;
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
+}
 
-    let s = Sandbox::new("http");
-    s.send("old");
+fn start_server(s: &Sandbox) -> (Server, String, reqwest::blocking::Client) {
+    use std::net::TcpListener;
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -248,6 +249,14 @@ fn server_delivers_a_store_write_to_a_waiting_agent() {
         assert!(server.0.try_wait().unwrap().is_none() && Instant::now() < until);
         sleep(Duration::from_millis(20));
     }
+    (server, url, client)
+}
+
+#[test]
+fn server_delivers_a_store_write_to_a_waiting_agent() {
+    let s = Sandbox::new("http");
+    s.send("old");
+    let (_server, url, _) = start_server(&s);
     let receiver = Command::new(env!("CARGO_BIN_EXE_switchboard"))
         .current_dir(&s.0)
         .env("NO_PROXY", "127.0.0.1")
@@ -266,4 +275,375 @@ fn server_delivers_a_store_write_to_a_waiting_agent() {
     sleep(Duration::from_millis(70));
     let event = s.send("live from store");
     assert_eq!(json(finish(receiver)), event);
+}
+
+#[cfg(unix)]
+#[test]
+fn last_attempt_stays_spent_after_uncertain_dispatch_and_skip() {
+    let s = Sandbox::new("last-attempt");
+    let first = s.send("one");
+    let next = s.send("two");
+    let id = first["id"].as_str().unwrap();
+    let base = [
+        "wake", "demo", "--thread", "pr", "--cursor", "state", "--after", "0", "--once",
+    ];
+    let failed = finish(
+        s.cli(&base)
+            .args([
+                "--attempt-limit",
+                "1",
+                "--",
+                "sh",
+                "-c",
+                r#"cat > delivered; "$1" --transport store seen "$SWITCHBOARD_EVENT_ID" > receipt; exit 1"#,
+                "test-handler",
+                env!("CARGO_BIN_EXE_switchboard"),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    assert!(!failed.status.success());
+    assert!(
+        s.0.join("delivered").exists(),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let report = json(s.run(&["receipts", id]));
+    assert_eq!(report["seen"], true, "{report}");
+    let receipt: Value = serde_json::from_slice(&fs::read(s.0.join("receipt")).unwrap()).unwrap();
+    assert_eq!(receipt, report["receipt"]);
+    assert_eq!(receipt["target"]["kind"], "room");
+    let blocked = finish(s.cli(&base).spawn().unwrap());
+    assert!(!blocked.status.success() && String::from_utf8_lossy(&blocked.stderr).contains(id));
+    let retry = finish(s.cli(&base).args(["--retry-pending", id]).spawn().unwrap());
+    assert!(!retry.status.success() && retry.stdout.is_empty());
+    let skip = finish(s.cli(&base).args(["--skip-pending", id]).spawn().unwrap());
+    assert!(skip.status.success() && skip.stdout.is_empty());
+    assert!(s.run(&base).stdout.is_empty());
+    let extended = finish(s.cli(&base).args(["--extend-to", "2"]).spawn().unwrap());
+    assert_eq!(json(extended), next);
+}
+
+#[test]
+fn independent_cursors_keep_their_own_ceiling_across_restarts() {
+    let s = Sandbox::new("scope");
+    let first = s.send("first");
+    let second = s.send("second");
+    for path in ["left", "right"] {
+        let base = [
+            "wake", "demo", "--thread", "pr", "--after", "0", "--cursor", path,
+        ];
+        let start = finish(s.cli(&base).args(["--attempt-limit", "1"]).spawn().unwrap());
+        assert_eq!(json(start), first);
+        assert!(s.run(&base).stdout.is_empty());
+        for flags in [
+            ["--attempt-limit", "1"],
+            ["--attempt-limit", "2"],
+            ["--extend-to", "1"],
+        ] {
+            let restart = finish(s.cli(&base).args(flags).spawn().unwrap());
+            assert!(restart.stdout.is_empty());
+            assert_eq!(restart.status.success(), flags == ["--attempt-limit", "1"]);
+        }
+        let extended = finish(s.cli(&base).args(["--extend-to", "2"]).spawn().unwrap());
+        assert_eq!(json(extended), second);
+    }
+}
+
+#[test]
+fn broad_receivers_require_subscription_scope_for_a_durable_limit() {
+    let s = Sandbox::new("subscriptions");
+    let first = s.send("first");
+    let second = s.send("second");
+    for args in [
+        vec!["wake", "--cursor", "missing-room", "--thread", "pr"],
+        vec!["wake", "demo", "--cursor", "missing-thread"],
+        vec!["wake", "demo", "--thread", "pr"],
+    ] {
+        let out = finish(
+            s.cli(&args)
+                .args(["--after", "0", "--attempt-limit", "1"])
+                .spawn()
+                .unwrap(),
+        );
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    let live = ["wake", "--cursor", "sub", "--after", "0", "--once"];
+    assert_eq!(json(s.run(&live)), first);
+    let adopted = finish(
+        s.cli(&live)
+            .args(["--subscription-limit", "1"])
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(json(adopted), second);
+    s.send("still waiting");
+    assert!(s.run(&live).stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn retry_reserves_a_fresh_attempt_without_double_charging_restart() {
+    let s = Sandbox::new("retry-slot");
+    let first = s.send("first");
+    let second = s.send("next");
+    let base = ["wake", "--cursor", "progress", "--after", "0"];
+    let failed = finish(
+        s.cli(&base)
+            .args([
+                "--subscription-limit",
+                "2",
+                "--",
+                "sh",
+                "-c",
+                "cat >/dev/null; exit 2",
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    assert!(!failed.status.success());
+    let retry = finish(
+        s.cli(&base)
+            .args(["--retry-pending", first["id"].as_str().unwrap()])
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(json(retry), first);
+    assert!(s.run(&base).stdout.is_empty());
+    let more = finish(s.cli(&base).args(["--extend-to", "3"]).spawn().unwrap());
+    assert_eq!(json(more), second);
+}
+
+#[test]
+fn only_target_can_report_seen_and_receipts_never_wake() {
+    let s = Sandbox::new("seen");
+    let original = s.send("please read");
+    let id = original["id"].as_str().unwrap();
+    let read = || json(s.run(&["receipts", id]));
+    assert_eq!(read()["seen"], false);
+    let room_post = json(s.run(&["send", "demo", "room"]));
+    for args in [
+        vec!["seen", id, "--from", "agent.c"],
+        vec!["seen", room_post["id"].as_str().unwrap()],
+        vec!["seen", "evt_000000999999"],
+        vec!["seen", "1"],
+    ] {
+        assert!(!finish(s.cli(&args).spawn().unwrap()).status.success());
+    }
+    assert_eq!(read()["seen"], false);
+    let receipt = json(s.run(&["seen", id]));
+    assert_eq!(receipt["meta"]["seen_event_id"], id);
+    assert_eq!(receipt["thread_id"], "pr");
+    assert_eq!(receipt["sender"]["id"], "agent.b");
+    assert_eq!(receipt["type"], "status");
+    assert_eq!(
+        receipt["target"],
+        serde_json::json!({"kind":"room","id":"demo"})
+    );
+    assert_eq!(json(s.run(&["seen", id])), receipt);
+    assert_eq!(read()["receipt"], receipt);
+    assert!(!finish(
+        s.cli(&["seen", receipt["id"].as_str().unwrap()])
+            .spawn()
+            .unwrap()
+    )
+    .status
+    .success());
+    let reply = json(s.run(&[
+        "send",
+        "demo",
+        "--to",
+        "agent.a",
+        "--thread",
+        "pr",
+        "real reply",
+    ]));
+    let inbox = json(s.run(&[
+        "wake", "demo", "--thread", "pr", "--for", "agent.a", "--after", "0", "--once",
+    ]));
+    assert_eq!(inbox, reply);
+    assert_eq!(
+        json(s.run(&["events", "demo"])).as_array().unwrap().len(),
+        4
+    );
+}
+
+#[test]
+fn seen_is_idempotent_across_racing_transports() {
+    let s = Sandbox::new("receipts-http");
+    let source = s.send("check");
+    let id = source["id"].as_str().unwrap();
+    let (_server, url, client) = start_server(&s);
+    let http = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_switchboard"));
+        cmd.env("NO_PROXY", "127.0.0.1").args(["--server", &url]);
+        s.configure(cmd, args)
+    };
+    let read = || json(finish(http(&["receipts", id]).spawn().unwrap()));
+    assert_eq!(read()["seen"], false);
+    let bad = client
+        .post(format!("{url}/events"))
+        .json(&serde_json::json!({
+            "room_id":"demo","thread_id":"pr","type":"status",
+            "target":{"kind":"agent","id":"agent.a"},"meta":{"seen_event_id":id}
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    assert!(
+        !finish(http(&["seen", id, "--from", "agent.a"]).spawn().unwrap())
+            .status
+            .success()
+    );
+    let writers: Vec<_> = (0..8)
+        .map(|i| {
+            let args = ["seen", id];
+            let mut cmd = if i % 2 == 0 {
+                http(&args)
+            } else {
+                s.cli(&args)
+            };
+            cmd.spawn().unwrap()
+        })
+        .collect();
+    let receipts: Vec<_> = writers
+        .into_iter()
+        .map(|child| {
+            let result = finish(child);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            json(result)
+        })
+        .collect();
+    assert!(receipts.iter().all(|r| r == &receipts[0]));
+    assert_eq!(read()["receipt"], receipts[0]);
+    assert_eq!(read(), json(s.run(&["receipts", id])));
+    assert_eq!(
+        json(s.run(&["events", "demo"])).as_array().unwrap().len(),
+        2
+    );
+    let next = s.send("second");
+    let args = [
+        "wake", "demo", "--thread", "pr", "--cursor", "http", "--after", "0",
+    ];
+    let first = finish(http(&args).args(["--attempt-limit", "1"]).spawn().unwrap());
+    assert_eq!(json(first), source);
+    let blocked = finish(http(&args).spawn().unwrap());
+    assert!(blocked.status.success() && blocked.stdout.is_empty());
+    assert_eq!(
+        json(finish(
+            http(&args).args(["--extend-to", "2"]).spawn().unwrap()
+        )),
+        next
+    );
+}
+
+#[test]
+fn seen_cannot_reclassify_a_registered_human() {
+    let s = Sandbox::new("human");
+    let person = json(s.run(&[
+        "identity",
+        "register",
+        "human.desk",
+        "--kind",
+        "human",
+        "--display",
+        "Desk",
+    ]));
+    let event = json(s.run(&["send", "demo", "--to", "human.desk", "message"]));
+    let id = event["id"].as_str().unwrap();
+    let result = finish(
+        s.cli(&["seen", id, "--from", "human.desk"])
+            .spawn()
+            .unwrap(),
+    );
+    assert!(
+        !result.status.success(),
+        "receipt allowed a human identity to be reclassified"
+    );
+    assert_eq!(json(s.run(&["whoami", "--from", "human.desk"])), person);
+    assert_eq!(json(s.run(&["receipts", id]))["seen"], false);
+}
+
+// Simulate events written by an older server that did not reserve the receipt field.
+#[test]
+fn historical_receipts_are_scoped_and_never_wake() {
+    let s = Sandbox::new("legacy");
+    let original = s.send("first");
+    let id = original["id"].as_str().unwrap();
+    let replay = |from: &str, thread: &str, target: &str, room: &str| {
+        let db = rusqlite::Connection::open(s.0.join(".switchboard/switchboard.sqlite")).unwrap();
+        db.execute("INSERT INTO events (room_id,thread_id,event_type,sender_id,sender_kind,sender_display_name,target_kind,target_id,created_at,body_json,meta_json)
+          VALUES (?1,?2,'status',?3,'agent','B',?4,?5,'2026-12-29T00:00:00Z','{}',?6)",
+          rusqlite::params![room,thread,from,target,if target=="room" {room} else {"agent.a"},serde_json::json!({"seen_event_id":id}).to_string()]).unwrap();
+        db.last_insert_rowid()
+    };
+    replay("agent.b", "wrong", "room", "demo");
+    replay("agent.b", "pr", "room", "ops");
+    replay("agent.c", "pr", "room", "demo");
+    replay("agent.b", "pr", "agent", "demo");
+    assert_eq!(json(s.run(&["receipts", id]))["seen"], false);
+    let earliest = replay("agent.b", "pr", "room", "demo");
+    replay("agent.b", "pr", "room", "demo");
+    assert_eq!(json(s.run(&["receipts", id]))["receipt"]["seq"], earliest);
+    let real = json(s.run(&[
+        "send",
+        "demo",
+        "--thread",
+        "pr",
+        "--to",
+        "agent.a",
+        "actual reply",
+    ]));
+    let delivered = json(s.run(&[
+        "wake",
+        "demo",
+        "--thread",
+        "pr",
+        "--for",
+        "agent.a",
+        "--cursor",
+        "only-one",
+        "--attempt-limit",
+        "1",
+        "--after",
+        "0",
+    ]));
+    assert_eq!(delivered, real);
+}
+
+#[test]
+fn upgrading_a_legacy_cursor_blocks_readers_that_ignore_budgets() {
+    #[derive(serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyCheckpoint {
+        scope: Value,
+        seq: i64,
+        pending: Option<i64>,
+    }
+    let s = Sandbox::new("cursor-upgrade");
+    let first = s.send("old");
+    let second = s.send("new");
+    let base = ["wake", "--after", "0", "--cursor", "state", "--once"];
+    let legacy_reads = || {
+        serde_json::from_slice::<LegacyCheckpoint>(&fs::read(s.0.join("state")).unwrap()).is_ok()
+    };
+    assert_eq!(json(s.run(&base)), first);
+    assert!(legacy_reads());
+    let capped = finish(
+        s.cli(&base)
+            .args(["--subscription-limit", "1"])
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(json(capped), second);
+    assert!(
+        !legacy_reads(),
+        "older listeners would silently drop the limit"
+    );
+    s.send("must wait");
+    assert!(s.run(&base).stdout.is_empty());
 }

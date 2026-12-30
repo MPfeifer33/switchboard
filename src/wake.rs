@@ -38,6 +38,15 @@ pub(crate) struct Wake {
     /// Stop after N deliveries across this listener (including replays).
     #[arg(long, conflicts_with = "once", value_parser = clap::value_parser!(u64).range(1..))]
     max_wakes: Option<u64>,
+    /// Persistent attempt ceiling for this receiver in one room and thread.
+    #[arg(long, requires_all = ["cursor", "room", "thread"], value_parser = clap::value_parser!(u64).range(1..))]
+    attempt_limit: Option<u64>,
+    /// Persistent ceiling across this entire subscription, including all matching threads.
+    #[arg(long, requires = "cursor", conflicts_with = "attempt_limit", value_parser = clap::value_parser!(u64).range(1..))]
+    subscription_limit: Option<u64>,
+    /// Explicitly raise an existing cursor ceiling to this absolute value.
+    #[arg(long, requires = "cursor", conflicts_with_all = ["attempt_limit", "subscription_limit"], value_parser = clap::value_parser!(u64).range(1..))]
+    extend_to: Option<u64>,
     /// Redeliver this unresolved event after checking the receiving session.
     #[arg(
         long,
@@ -158,14 +167,23 @@ impl Wake {
             thread: self.thread.clone(),
         };
         let cursor = self.cursor.as_deref().map(Cursor::open).transpose()?;
-        let (mut after, mut pending) = self.resume(&source, &scope, cursor.as_ref())?;
+        let mut progress = self.resume(&source, scope, cursor.as_ref())?;
+        if progress.exhausted() {
+            ensure!(
+                progress.pending.is_none(),
+                "attempt limit exhausted, use --extend-to before retrying"
+            );
+            eprintln!("Attempt limit exhausted. Use --extend-to to raise it.");
+            return Ok(());
+        }
         let limit = if self.once { Some(1) } else { self.max_wakes };
         let mut delivered = 0;
         eprintln!(
-            "Listening for direct events for {} after seq {after}",
-            self.identity
+            "Listening for direct events for {} after seq {}",
+            self.identity, progress.seq
         );
         loop {
+            let after = progress.seq;
             let events = match source.page(self, after) {
                 Ok(events) => events,
                 Err(err) if retryable(&err) => {
@@ -178,10 +196,11 @@ impl Wake {
                 Err(err) => return Err(err),
             };
             for event in events {
+                let after = progress.seq;
                 ensure!(
-                    event.seq > after
+                    event.seq > progress.seq
                         && event.id == event_id(event.seq)
-                        && pending.is_none_or(|seq| seq == event.seq)
+                        && progress.pending.is_none_or(|seq| seq == event.seq)
                         && event_matches(
                             &event,
                             self.room.as_deref(),
@@ -191,23 +210,35 @@ impl Wake {
                         ),
                     "unexpected event in wake inbox after seq {after}"
                 );
-                if event.sender.id != self.identity {
+                // Old servers could put the reserved marker on a direct event.
+                // Never wake for receipts, including malformed historical ones.
+                let dispatch =
+                    event.sender.id != self.identity && !crate::receipt::has_marker(&event.meta);
+                ensure!(
+                    dispatch || progress.pending.is_none(),
+                    "pending event is no longer eligible for dispatch"
+                );
+                if dispatch {
                     // Record the attempt before crossing the process boundary. A
                     // crash or nonzero exit cannot prove whether the agent got it.
                     if let Some(file) = &cursor {
-                        file.save(&scope, after, Some(event.seq))?;
+                        progress.pending = Some(event.seq);
+                        if let Some(budget) = &mut progress.budget {
+                            budget.spent += 1;
+                        }
+                        file.save(&progress)?;
                     }
                     self.deliver(&event).with_context(|| {
                         format!("failed to deliver {} (last cursor {after})", event.id)
                     })?;
                     delivered += 1;
                 }
-                pending = None;
-                after = event.seq;
+                progress.pending = None;
+                progress.seq = event.seq;
                 if let Some(file) = &cursor {
-                    file.save(&scope, after, None)?;
+                    file.save(&progress)?;
                 }
-                if limit == Some(delivered) {
+                if progress.exhausted() || limit == Some(delivered) {
                     return Ok(());
                 }
             }
@@ -217,20 +248,29 @@ impl Wake {
     fn resume(
         &self,
         source: &Source,
-        scope: &Scope,
+        scope: Scope,
         cursor: Option<&Cursor<'_>>,
-    ) -> Result<(i64, Option<i64>)> {
-        let saved = cursor.map(|file| file.read(scope)).transpose()?.flatten();
-        let mut after = match saved.as_ref().map(|c| c.seq).or(self.after) {
-            Some(seq) => seq,
-            None => source.latest()?,
+    ) -> Result<Checkpoint> {
+        let saved = cursor.map(|file| file.read(&scope)).transpose()?.flatten();
+        let mut changed = saved.is_none();
+        let mut progress = match saved {
+            Some(checkpoint) => checkpoint,
+            None => Checkpoint {
+                scope,
+                seq: match self.after {
+                    Some(seq) => seq,
+                    None => source.latest()?,
+                },
+                pending: None,
+                budget: None,
+            },
         };
-        let mut pending = saved.as_ref().and_then(|c| c.pending);
-        if let Some(seq) = pending {
+        if let Some(seq) = progress.pending {
             let id = event_id(seq);
             if self.skip_pending.as_ref() == Some(&id) {
-                after = seq;
-                pending = None;
+                progress.seq = seq;
+                progress.pending = None;
+                changed = true;
             } else {
                 ensure!(self.retry_pending.as_ref() == Some(&id),
                     "delivery of {id} is uncertain. Check the receiving session, then use --retry-pending {id} or --skip-pending {id}");
@@ -241,12 +281,37 @@ impl Wake {
                 "no unresolved event in this cursor"
             );
         }
-        if let Some(file) = cursor {
-            if saved.is_none() || self.skip_pending.is_some() {
-                file.save(scope, after, None)?;
+        if let Some(limit) = self.attempt_limit.or(self.subscription_limit) {
+            if let Some(budget) = &progress.budget {
+                ensure!(
+                    budget.limit == limit,
+                    "saved attempt limit is {}, omit the flag or use --extend-to",
+                    budget.limit
+                );
+            } else {
+                progress.budget = Some(Budget { limit, spent: 0 });
+                changed = true;
             }
         }
-        Ok((after, pending))
+        if let Some(limit) = self.extend_to {
+            let budget = progress
+                .budget
+                .as_mut()
+                .context("no saved attempt limit to extend")?;
+            ensure!(
+                limit > budget.limit,
+                "--extend-to must exceed the saved ceiling of {}",
+                budget.limit
+            );
+            budget.limit = limit;
+            changed = true;
+        }
+        if let Some(file) = cursor {
+            if changed {
+                file.save(&progress)?;
+            }
+        }
+        Ok(progress)
     }
 
     fn deliver(&self, event: &SwitchEvent) -> Result<()> {
@@ -291,10 +356,35 @@ struct Scope {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Budget {
+    limit: u64,
+    spent: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Checkpoint {
     scope: Scope,
     seq: i64,
     pending: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    budget: Option<Budget>,
+}
+
+impl Checkpoint {
+    fn exhausted(&self) -> bool {
+        self.budget.as_ref().is_some_and(|b| b.spent >= b.limit)
+    }
+}
+
+// Legacy readers ignore extra JSON fields. Wrapping capped checkpoints
+// removes the required top-level seq/scope, so an older listener fails
+// before dispatch instead of silently discarding a saved ceiling.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum CursorFormat<T> {
+    Capped { wake_v2: T },
+    Legacy(T),
 }
 
 struct Cursor<'a> {
@@ -320,32 +410,54 @@ impl<'a> Cursor<'a> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let saved: Checkpoint =
+        let stored: CursorFormat<Checkpoint> =
             serde_json::from_reader(File::open(self.path)?).context("invalid wake cursor")?;
+        let (saved, capped) = match stored {
+            CursorFormat::Capped { wake_v2 } => (wake_v2, true),
+            CursorFormat::Legacy(saved) => (saved, false),
+        };
+        ensure!(
+            saved.budget.is_some() == capped,
+            "invalid wake cursor budget format"
+        );
         ensure!(
             &saved.scope == scope
                 && saved.seq >= 0
                 && saved.pending.is_none_or(|seq| seq > saved.seq),
             "wake cursor does not match this source, agent, room and thread"
         );
+        if let Some(budget) = &saved.budget {
+            ensure!(
+                budget.limit > 0 && budget.spent <= budget.limit,
+                "invalid wake attempt budget"
+            );
+        }
         Ok(Some(saved))
     }
 
-    fn save(&self, scope: &Scope, seq: i64, pending: Option<i64>) -> Result<()> {
+    fn save(&self, progress: &Checkpoint) -> Result<()> {
         let tmp = self
             .path
             .with_added_extension(format!("tmp-{}", std::process::id()));
         let mut file = File::create_new(&tmp)?;
-        serde_json::to_writer(
-            &mut file,
-            &Checkpoint {
-                scope: scope.clone(),
-                seq,
-                pending,
-            },
-        )?;
+        let stored = if progress.budget.is_some() {
+            CursorFormat::Capped { wake_v2: progress }
+        } else {
+            CursorFormat::Legacy(progress)
+        };
+        serde_json::to_writer(&mut file, &stored)?;
         file.sync_all()?;
         fs::rename(tmp, self.path)?;
+        // Persist the directory entry before the handler can consume the event.
+        #[cfg(unix)]
+        {
+            let parent = self
+                .path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 }

@@ -92,3 +92,37 @@ test("Pi emits custom follow-ups only in the subscribed session", { timeout: 500
   assert.equal(msg.customType, "switchboard");
   assert.ok(msg.content.includes("\u2028more"));
 });
+
+test("Pi forwards the scoped receiver budget once per subscription", { timeout: 5000 }, async (t) => {
+  const { default: extension } = await import("../adapters/pi.js");
+  const dir = mkdtempSync(join(tmpdir(), "switchboard-pi-budget-"));
+  const bin = join(dir, "switchboard");
+  writeFileSync(bin, `#!${process.execPath}
+    console.log(JSON.stringify({ ...${JSON.stringify(event)}, body: { args: process.argv.slice(2) } }));
+  `, { mode: 0o700 });
+  const saved = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("SWITCHBOARD_")));
+  const { promise, resolve } = Promise.withResolvers();
+  let subscribe, shutdown;
+  t.after(() => {
+    shutdown?.();
+    for (const key of Object.keys(process.env)) if (key.startsWith("SWITCHBOARD_")) delete process.env[key];
+    Object.assign(process.env, saved);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const key of Object.keys(process.env)) if (key.startsWith("SWITCHBOARD_")) delete process.env[key];
+  Object.assign(process.env, {
+    SWITCHBOARD_BIN: bin, SWITCHBOARD_CURSOR: "progress", SWITCHBOARD_THREAD: "pr",
+    SWITCHBOARD_ATTEMPT_LIMIT: "3", SWITCHBOARD_MAX_WAKES: "1",
+  });
+  extension({
+    registerCommand(_, command) { subscribe = command.handler; },
+    on(_, fn) { shutdown = fn; },
+    sendMessage(msg) { resolve(JSON.parse(msg.content.split("\n").at(-1)).body.args); },
+  });
+  subscribe("agent.b demo", { cwd: dir, ui: { notify() {} } });
+  const args = await promise;
+  for (const [name, value] of [["--thread","pr"], ["--attempt-limit","3"], ["--max-wakes","1"], ["--cursor","progress"]]) {
+    assert.equal(args.filter(arg => arg === name).length, 1, name);
+    assert.equal(args[args.indexOf(name)+1], value);
+  }
+});

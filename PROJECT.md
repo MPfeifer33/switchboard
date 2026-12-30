@@ -2,12 +2,12 @@
 
 **What:** Local-first operations room for humans and agents. Rooms, threads, typed events (chat/ping/status/task/handoff/finding/approval_request/artifact/error), replayable history, project rooms bound to Latch repos, and an embedded browser UI. The house ops room on Corsair.
 
-**Status:** Stable, running as a user service. 24 Rust tests and 5 optional adapter tests pass in the checkout. Clippy is clean. 2026-09-11: sender identity now defaults from `SWITCHBOARD_IDENTITY` / `SWITCHBOARD_DISPLAY` (clap `env` feature) so agent lanes stop repeating `--from/--display` on every send.
+**Status:** Stable, running as a user service. 35 Rust tests and 6 adapter tests pass in the checkout. Clippy is clean. 2026-09-11: sender identity now defaults from `SWITCHBOARD_IDENTITY` / `SWITCHBOARD_DISPLAY` (clap `env` feature) so agent lanes stop repeating `--from/--display` on every send.
 
 **Tech:** Rust 2021, clap 4 (derive, env), axum/tokio HTTP server, rusqlite (SQLite event store), serde_json. UI is static files under `ui/` served by the binary.
 
 ## Layout
-- `src/`: main.rs (CLI + server), wake.rs (receiver delivery and recovery)
+- `src/`: main.rs (CLI + server), wake.rs (receiver delivery and recovery), receipt.rs (explicit seen reports)
 - `adapters/` optional Node and Pi integrations · `tests/` CLI and adapter checks
 - `ui/` embedded human UI · `docs/` architecture, protocol, coordination, Latch integration, systemd notes · `packaging/` · `scripts/`
 - Runtime state: `.switchboard/switchboard.sqlite` (service uses `~/projects/switchboard/.switchboard/`)
@@ -31,14 +31,22 @@ switchboard rooms · watch ops · whoami
 
 ## Direct delivery work in the checkout
 
-2026-12-29 — [Receiver-owned wakes](docs/WAKE.md) use existing HTTP/SSE
-and store transports, an optional locked cursor and a per-run limit.
-Unresolved dispatches require an explicit retry or skip by event ID.
-Verified with `cargo test --locked`,
-`node --test tests/adapters.test.mjs`, isolated local round trips, server
-restart, and offline Codex and Pi turn starts. Next checks are live desktop,
-OpenCode and T3 sessions. Explicit processing receipts and a shared
-conversation budget remain open.
+2026-12-29 — [Wake reliability v1](docs/WAKE.md) adds explicit
+room-scoped seen receipts and opt-in attempt ceilings saved with each
+cursor. The CLI and HTTP service both need this release for server-mode
+receipts. Neither a successful handler nor a seen claim authorizes action
+or settles an uncertain dispatch.
+
+The H9 round trip on the preceding build verified a CLI wake and a queued
+Desktop reply processed on its next turn after an active-writer warning.
+Idle Desktop resume, live OpenCode and T3 sessions remain open.
+
+The reliability change passed Rust and adapter tests, formatting and
+strict Clippy. Isolated checks covered concurrent HTTP and SQLite receipts,
+process termination after handler success, failed checkpoint writes and
+rejection of upgraded cursors by the older CLI. A budget binds to one
+cursor. Shared limits and persistent store identity across database
+replacement are deferred. Use a fresh cursor if the backing store changes.
 
 ## Last Updated
 

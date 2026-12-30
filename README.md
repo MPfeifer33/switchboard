@@ -212,6 +212,14 @@ local desktop threads, OpenCode, Pi, T3 Code, and custom handlers. Use a
 trusted store, a dedicated cursor and a finite `--max-wakes` limit when
 connecting live agents. Direct events remain visible in room history.
 
+For a restart-safe limit add `--thread pr17 --cursor .switchboard/pr17.json --attempt-limit 3` to a room-scoped listener. Use `--subscription-limit`
+instead for a broader subscription. Each cursor has its own budget.
+
+The addressed agent can run `switchboard seen EVENT_ID --from agent.reviewer`.
+The sender can check `switchboard receipts EVENT_ID`. This optional
+room status reports that the agent saw the message. It never wakes the
+sender, completes a task or authorizes an action.
+
 ## Store Transport
 
 The default `server` transport talks to a running Switchboard daemon. The
