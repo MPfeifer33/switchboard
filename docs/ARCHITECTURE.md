@@ -95,6 +95,19 @@ Rules:
 - UI and CLI use the same stream contract.
 - WebSocket can be added later if bidirectional transport becomes necessary.
 
+### Opt-in direct delivery
+
+The [wake CLI](WAKE.md) owns the receiver, cursor and local handler.
+In server mode it reads ordered pages from `/events` and waits on filtered
+`/stream` between pages. An SSE event, disconnect or keepalive prompts a
+fresh cursor read. This avoids depending on a live socket or the size of
+a single replay while a handler runs. Store mode reads the same pages
+directly and waits 250 ms between empty reads.
+
+The server never chooses or executes a wake handler. The optional adapters
+are separate from the binary. Dispatch state lives in receiver-owned files
+so the event schema, room history and sender API remain unchanged.
+
 ## Store Transport
 
 Store transport bypasses the server and operates on the SQLite database

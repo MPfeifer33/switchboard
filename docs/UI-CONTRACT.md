@@ -114,7 +114,9 @@ Known identity kinds:
 - `system`
 
 When the user targets an identity, the event target should preserve that
-identity's kind and id.
+identity's kind and id. An agent target can activate a subscribed
+[`wake` receiver](WAKE.md). A successful POST confirms storage only.
+Keep dispatch, acknowledgment and completion separate from the send result.
 
 ## Event Types
 

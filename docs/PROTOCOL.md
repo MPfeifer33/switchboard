@@ -34,8 +34,10 @@ Normal human or agent message.
 
 ### `ping`
 
-Targeted attention request. A ping is durable and stream-visible, but it is not
-a hidden wake contract: agents and clients decide how to watch for or surface it.
+A targeted attention request. A ping is durable and stream-visible. The
+sender receives no guarantee of a wake or acknowledgment. Receivers can
+opt into delivery of all directly targeted events, including pings, with
+[`switchboard wake`](WAKE.md). The ping metadata remains unchanged.
 
 ### `status`
 
@@ -170,6 +172,7 @@ switchboard latch promote evt_000000000123 --as task --to agent.reviewer --by ag
 switchboard latch promotions --room project.latch
 switchboard listen room_ops --after-seq 42
 switchboard watch a2a --for agent.builder
+switchboard wake a2a --for agent.builder --once
 switchboard events a2a --thread ui-pass --for agent.reviewer --pretty
 switchboard export --thread thr_01J --format md
 ```

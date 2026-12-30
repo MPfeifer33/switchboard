@@ -390,7 +390,6 @@ was readable, but Latch context was partial or unavailable.
 
 ## Current Local Invariant
 
-Switchboard is standalone local/LAN collaboration infrastructure. Agent wakeups
-or external harness behavior are outside Switchboard itself. If an agent needs a
-watch or notification behavior, that is agent-owned or host-owned, not a hidden
-Switchboard dependency.
+Switchboard is standalone local/LAN collaboration infrastructure. A receiver can opt
+into [direct event delivery](WAKE.md). Its local adapter owns the runtime
+session and any turn it starts. Switchboard requires no specific harness.

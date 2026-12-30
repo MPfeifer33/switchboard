@@ -29,6 +29,8 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+mod wake;
+
 const DEFAULT_BIND: &str = "127.0.0.1:7373";
 const DEFAULT_SERVER: &str = "http://127.0.0.1:7373";
 const DEFAULT_DB: &str = ".switchboard/switchboard.sqlite";
@@ -92,7 +94,11 @@ enum Command {
         text: Vec<String>,
 
         /// Stable sender id.
-        #[arg(long = "from", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
+        #[arg(
+            long = "from",
+            env = "SWITCHBOARD_IDENTITY",
+            default_value = "agent.local"
+        )]
         from_id: String,
 
         /// Human-readable sender name.
@@ -132,7 +138,11 @@ enum Command {
         room: String,
 
         /// Stable sender id.
-        #[arg(long = "from", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
+        #[arg(
+            long = "from",
+            env = "SWITCHBOARD_IDENTITY",
+            default_value = "agent.local"
+        )]
         from_id: String,
 
         /// Human-readable sender name.
@@ -155,6 +165,8 @@ enum Command {
         #[arg(long)]
         pretty: bool,
     },
+    #[command(about = "Wake a receiving agent on direct events, or emit them as JSONL")]
+    Wake(wake::Wake),
     #[command(about = "Stream events as JSONL, with optional cursor replay")]
     Listen {
         /// Optional room filter.
@@ -237,7 +249,11 @@ enum Command {
         thread: Option<String>,
 
         /// Switchboard identity to prepare context for.
-        #[arg(long = "for", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
+        #[arg(
+            long = "for",
+            env = "SWITCHBOARD_IDENTITY",
+            default_value = "agent.local"
+        )]
         for_id: String,
 
         /// Optional explicit Latch actor override.
@@ -255,7 +271,11 @@ enum Command {
     #[command(about = "Show one identity by sender id")]
     Whoami {
         /// Identity id to show.
-        #[arg(long = "from", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
+        #[arg(
+            long = "from",
+            env = "SWITCHBOARD_IDENTITY",
+            default_value = "agent.local"
+        )]
         from_id: String,
 
         /// Pretty-print JSON.
@@ -365,7 +385,11 @@ enum ProjectCommand {
         room: String,
 
         /// Switchboard identity to fetch context for.
-        #[arg(long = "for", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
+        #[arg(
+            long = "for",
+            env = "SWITCHBOARD_IDENTITY",
+            default_value = "agent.local"
+        )]
         for_id: String,
 
         /// Optional explicit Latch actor override.
@@ -419,7 +443,11 @@ enum LatchCommand {
         as_type: LatchPromotionKind,
 
         /// Switchboard identity creating the durable record.
-        #[arg(long = "by", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
+        #[arg(
+            long = "by",
+            env = "SWITCHBOARD_IDENTITY",
+            default_value = "agent.local"
+        )]
         created_by: String,
 
         /// Optional explicit Latch actor override.
@@ -489,7 +517,11 @@ enum HistoryCommand {
         thread: Option<String>,
 
         /// Switchboard identity to fetch personal Latch context for.
-        #[arg(long = "for", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
+        #[arg(
+            long = "for",
+            env = "SWITCHBOARD_IDENTITY",
+            default_value = "agent.local"
+        )]
         for_id: String,
 
         /// Optional explicit Latch actor override.
@@ -515,7 +547,11 @@ enum HistoryCommand {
         thread: Option<String>,
 
         /// Switchboard identity to fetch personal Latch context for.
-        #[arg(long = "for", env = "SWITCHBOARD_IDENTITY", default_value = "agent.local")]
+        #[arg(
+            long = "for",
+            env = "SWITCHBOARD_IDENTITY",
+            default_value = "agent.local"
+        )]
         for_id: String,
 
         /// Optional explicit Latch actor override.
@@ -1090,6 +1126,7 @@ fn main() -> Result<()> {
             thread,
             pretty,
         ),
+        Command::Wake(wake) => wake.run(args.transport, &args.server, &args.db),
         Command::Listen {
             room,
             after,
@@ -1266,17 +1303,17 @@ async fn ui_index() -> Html<&'static str> {
 }
 
 async fn health(State(state): State<AppState>) -> Response {
-    let latest_seq = match state.store.lock() {
-        Ok(store) => store.latest_seq().unwrap_or(0),
-        Err(_) => 0,
-    };
-    Json(Health {
-        status: "ok",
-        latest_seq,
-        bind_mode: state.bind_mode,
-        db_path: state.db_path.display().to_string(),
-    })
-    .into_response()
+    // A fabricated zero here could replay the full inbox of a new wake listener.
+    with_store(&state, Store::latest_seq)
+        .map(|latest_seq| {
+            Json(Health {
+                status: "ok",
+                latest_seq,
+                bind_mode: state.bind_mode,
+                db_path: state.db_path.display().to_string(),
+            })
+        })
+        .into_response()
 }
 
 async fn list_rooms(State(state): State<AppState>) -> Response {

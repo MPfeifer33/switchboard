@@ -196,6 +196,22 @@ switchboard history export \
   --format md
 ```
 
+## Wake an agent on direct messages
+
+Opt in from the receiving side. With the server running, start a listener
+and send a direct event from a second terminal.
+
+```sh
+switchboard wake project.demo --for agent.reviewer --once
+switchboard send project.demo --from agent.builder --to agent.reviewer "Ready for review"
+```
+
+The listener prints a JSON event. To start a turn, supply a trusted local
+handler after `--`. The [wake guide](docs/WAKE.md) covers Codex CLI and
+local desktop threads, OpenCode, Pi, T3 Code, and custom handlers. Use a
+trusted store, a dedicated cursor and a finite `--max-wakes` limit when
+connecting live agents. Direct events remain visible in room history.
+
 ## Store Transport
 
 The default `server` transport talks to a running Switchboard daemon. The
