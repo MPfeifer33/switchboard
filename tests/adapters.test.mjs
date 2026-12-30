@@ -12,7 +12,7 @@ const event = {
 };
 
 // Deliberately exclude real agent programs from PATH.
-function invoke(t, runtime, pending = 0) {
+function invoke(t, runtime, pending = 0, resumeWarning = false) {
   const dir = mkdtempSync(join(tmpdir(), "switchboard-adapter-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log = join(dir, "calls");
@@ -21,6 +21,7 @@ function invoke(t, runtime, pending = 0) {
     const args = process.argv.slice(2);
     const stdin = args.at(-1) === "-" ? fs.readFileSync(0, "utf8") : null;
     fs.appendFileSync(process.env.LOG, JSON.stringify({args, stdin}) + "\\n");
+    if (args[0] === "queue" && ${resumeWarning}) console.error("queued but could not resume: active writer");
     if (args[1] === "show") console.log(JSON.stringify({
       thread: { threadId: "session-1", pendingRequestCount: ${pending} }
     }));
@@ -29,6 +30,7 @@ function invoke(t, runtime, pending = 0) {
     input: JSON.stringify(event), env: { PATH: dir, LOG: log }, encoding: "utf8", timeout: 5000,
   });
   assert.equal(result.status, pending ? 1 : 0, result.stderr);
+  if (resumeWarning) assert.match(result.stderr, /queued but could not resume: active writer/);
   return readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
 }
 
@@ -48,6 +50,13 @@ for (const [runtime, args] of [
     assert.deepEqual(data.body, event.body);
   });
 }
+
+test("Codex resume warning stays visible without a second enqueue", (t) => {
+  const calls = invoke(t, "codex", 0, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].args[0], "queue");
+  assert.ok(calls[0].args.includes("--resume"));
+});
 
 test("T3 with a pending request never receives send", (t) => {
   const calls = invoke(t, "t3", 1);

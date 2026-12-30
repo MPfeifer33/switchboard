@@ -29,6 +29,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 
+mod discovery;
 mod receipt;
 mod wake;
 
@@ -178,6 +179,13 @@ enum Command {
     #[command(about = "Check the first reported seen receipt for a direct event")]
     Receipts {
         event_id: String,
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Check advertised receiver capacity for an agent in one room and thread")]
+    Reachable {
+        #[command(flatten)]
+        query: discovery::Lookup,
         #[arg(long)]
         pretty: bool,
     },
@@ -1162,6 +1170,9 @@ fn main() -> Result<()> {
             None,
             pretty,
         ),
+        Command::Reachable { query, pretty } => {
+            query.run(args.transport, &args.server, &args.db, pretty)
+        }
         Command::Wake(wake) => wake.run(args.transport, &args.server, &args.db),
         Command::Listen {
             room,
@@ -1314,6 +1325,8 @@ async fn serve(bind: String, db_path: PathBuf, lan: bool) -> Result<()> {
             "/events/{event_id}/seen",
             get(receipt::get).post(receipt::post),
         )
+        .route("/reachable", get(discovery::reachable))
+        .route("/receiver-leases", post(discovery::change))
         .route("/stream", get(stream_events))
         .route("/export/thread/{thread_id}/md", get(export_thread_md))
         .route("/export/thread/{thread_id}/json", get(export_thread_json))
@@ -1773,6 +1786,7 @@ impl Store {
     }
 
     fn init(&self) -> Result<()> {
+        self.conn.execute_batch(discovery::INIT)?;
         self.conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS identities (

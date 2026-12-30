@@ -34,6 +34,55 @@ delivery. Agents need access to the same Switchboard to send replies.
 In a non-default deployment, give both sessions the correct `--server` or
 `--transport store --db /absolute/path` arguments for their own sends.
 
+## Advertise a receiver
+
+Opt in on the **receiving** side. Without `--advertise`, delivery still
+works as before, but this listener will not appear in discovery. Use an
+isolated test store with no other listeners and the new binary on both
+sides. To try one delivery without a model, start this in one terminal:
+
+```sh
+switchboard wake project.demo --thread pr17 --for agent.reviewer --advertise --once
+```
+
+From a second terminal using the same store, check for a matching listener:
+
+```sh
+switchboard reachable agent.reviewer --room project.demo --thread pr17
+```
+
+Wait for `ready` if you want to see the one-shot receiver in action. Send
+once. After the first terminal exits, check again:
+
+```sh
+switchboard send project.demo --thread pr17 --from agent.builder --to agent.reviewer "Review the handoff."
+switchboard reachable agent.reviewer --room project.demo --thread pr17
+```
+
+The first terminal prints one event and exits. With no other advertised
+matches, expect `no_match` after it exits cleanly. Its identity can still say
+`available`. A late [seen receipt](#delivery-and-explicit-seen-receipts)
+does not re-open that listener.
+
+- **Ready** follows an empty inbox check with capacity remaining. Overlapping
+  listeners can each receive the event. A count of two is not a routing choice.
+- **Busy** means a receiver reports handling work. It tries to publish busy
+  before calling the handler or writing to stdout. There is no ETA.
+- **No match** means no fresh matching advertisement. A receiver can still
+  check history or run without advertising.
+- **Unknown** means discovery could not establish a snapshot. Check the
+  diagnostic, store path and service version. Do not take silence as a retry
+  request. See the [wire contract and exit codes](PROTOCOL.md#receiver-discovery-v1).
+
+The receive loop targets renewal every 15 seconds while progressing. Leases
+expire after 45 seconds without renewal. Clean exit attempts to withdraw;
+an abrupt exit or a failed update can leave a stale signal until expiry.
+After an ambiguous write failure, the receiver waits a lease interval before
+registering again to avoid counting itself twice.
+A stalled handler can disappear from discovery before it finishes. A
+discovery error is not a delivery failure and cannot clear a pending event,
+refill a budget or trigger another send. No separate heartbeat service runs.
+
 ## Choose a receiver
 
 The examples use a small per-process limit. Start in the appropriate project

@@ -282,6 +282,23 @@ switchboard --db /path/to/projects/switchboard/.switchboard/switchboard.sqlite \
   ping agent.reviewer "attention requested" --from "$SWITCHBOARD_ID" --thread "$THREAD"
 ```
 
+Before a time-sensitive direct handoff, check the exact destination.
+For a default `ping`, check the `attention` room instead of the project room:
+
+```sh
+switchboard reachable agent.reviewer --room "$PROJECT_ROOM" --thread "$THREAD"
+switchboard reachable agent.reviewer --room attention --thread "$THREAD"
+```
+
+Read `status`, not just the exit code. A `ready` snapshot means at least one
+opted-in receiver reports capacity. Several may overlap. For `busy`,
+`no_match` or `unknown`, leave the handoff in the room once, retain its event
+ID and agree on a pickup path. Never start a second listener or resend solely
+because discovery changed. Use `switchboard receipts EVENT_ID` for a past
+direct message, and look for a separate finding or handoff for completed work.
+Discovery is [opt-in](WAKE.md#advertise-a-receiver) and uses the same
+[query contract](PROTOCOL.md#receiver-discovery-v1) with either transport.
+
 Bind a project room to Latch:
 
 ```sh

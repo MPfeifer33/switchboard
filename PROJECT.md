@@ -2,12 +2,12 @@
 
 **What:** Local-first operations room for humans and agents. Rooms, threads, typed events (chat/ping/status/task/handoff/finding/approval_request/artifact/error), replayable history, project rooms bound to Latch repos, and an embedded browser UI. The house ops room on Corsair.
 
-**Status:** Stable, running as a user service. 35 Rust tests and 6 adapter tests pass in the checkout. Clippy is clean. 2026-09-11: sender identity now defaults from `SWITCHBOARD_IDENTITY` / `SWITCHBOARD_DISPLAY` (clap `env` feature) so agent lanes stop repeating `--from/--display` on every send.
+**Status:** Running as a user service. Receiver discovery v1 is opt-in via `wake --advertise`. Sender identity defaults from `SWITCHBOARD_IDENTITY` / `SWITCHBOARD_DISPLAY`.
 
 **Tech:** Rust 2021, clap 4 (derive, env), axum/tokio HTTP server, rusqlite (SQLite event store), serde_json. UI is static files under `ui/` served by the binary.
 
 ## Layout
-- `src/`: main.rs (CLI + server), wake.rs (receiver delivery and recovery), receipt.rs (explicit seen reports)
+- `src/`: main.rs (CLI + server), wake.rs (receiver delivery and recovery), receipt.rs (explicit seen reports), discovery.rs (receiver leases and lookup)
 - `adapters/` optional Node and Pi integrations · `tests/` CLI and adapter checks
 - `ui/` embedded human UI · `docs/` architecture, protocol, coordination, Latch integration, systemd notes · `packaging/` · `scripts/`
 - Runtime state: `.switchboard/switchboard.sqlite` (service uses `~/projects/switchboard/.switchboard/`)
@@ -28,6 +28,25 @@ switchboard prep <project-room>            # room events + Latch context before 
 switchboard latch promote <evt_id> --as decision
 switchboard rooms · watch ops · whoami
 ```
+
+## Receiver discovery v1
+
+2026-12-29 — [Receiver discovery](docs/RECEIVER-DISCOVERY-PLAN.md) adds
+`reachable`. [Advertised receivers](docs/WAKE.md#advertise-a-receiver) report
+capacity separately from identity, queued messages and receipts. A receiver
+that loses contact may remain visible for 45 seconds. Overlapping listeners
+can still dispatch the same event.
+
+All 50 Rust tests passed, including real-clock expiry, along with 7 Node
+adapter tests, strict Clippy and formatting. To include the slow case run
+`cargo test --locked --offline -- --include-ignored`.
+Additional disposable checks covered stalled handlers, a
+lost registration response, WAL visibility and a fake Codex resume warning.
+An incomplete database copy or a concurrent journal transition can yield
+`unknown`. Treat it as an inconclusive reading and keep the original event.
+Upgrade both the CLI and the service for server-mode discovery. Existing
+listeners must opt in on their next launch. Verification used disposable
+fixtures, not live agents.
 
 ## Direct delivery work in the checkout
 

@@ -1,5 +1,6 @@
 //! Receiver-owned delivery. Only the local command line selects a program.
 use crate::{
+    discovery::{Lease, LeaseState, LEASE_TTL, RENEW_INTERVAL},
     event_id, event_matches, trim_server, validate_id, validate_optional_id, Store, SwitchEvent,
     TransportMode,
 };
@@ -13,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, clap::Args)]
@@ -35,6 +36,9 @@ pub(crate) struct Wake {
     /// Exit after delivering one matching event.
     #[arg(long)]
     once: bool,
+    /// Publish temporary receiver availability while this wake loop is progressing.
+    #[arg(long)]
+    advertise: bool,
     /// Stop after N deliveries across this listener (including replays).
     #[arg(long, conflicts_with = "once", value_parser = clap::value_parser!(u64).range(1..))]
     max_wakes: Option<u64>,
@@ -105,7 +109,7 @@ impl Source {
         }
     }
 
-    fn page(&self, wake: &Wake, after: i64) -> Result<Vec<SwitchEvent>> {
+    fn page(&self, wake: &Wake, after: i64, on_idle: impl FnOnce()) -> Result<Vec<SwitchEvent>> {
         let room = wake.room.as_deref();
         let thread_id = wake.thread.as_deref();
         let id = wake.identity.as_str();
@@ -114,6 +118,7 @@ impl Source {
                 let events =
                     store.list_events(room, thread_id, Some("agent"), Some(id), after, 100)?;
                 if events.is_empty() {
+                    on_idle();
                     thread::sleep(Duration::from_millis(250));
                 }
                 Ok(events)
@@ -128,21 +133,24 @@ impl Source {
                 }
                 let seq = after.to_string();
                 query.push(("after_seq", &seq));
-                let events: Vec<SwitchEvent> = client
-                    .get(format!("{url}/events"))
-                    .query(&query)
-                    .send()?
-                    .error_for_status()?
-                    .json()?;
+                // Bound both halves of an idle cycle when advertising. A stream
+                // normally yields a keepalive at 15s. A stalled read must not
+                // keep a receiver advertising ready in the background.
+                let mut request = client.get(format!("{url}/events")).query(&query);
+                if wake.advertise {
+                    request = request.timeout(Duration::from_secs(5));
+                }
+                let events: Vec<SwitchEvent> = request.send()?.error_for_status()?.json()?;
                 if events.is_empty() {
+                    on_idle();
                     // SSE replay closes the query/subscribe race. Treat the first
                     // frame (including a keepalive) only as a reason to recheck
                     // the durable cursor, even after a lagged broadcast or EOF.
-                    let stream = client
-                        .get(format!("{url}/stream"))
-                        .query(&query)
-                        .send()?
-                        .error_for_status()?;
+                    let mut request = client.get(format!("{url}/stream")).query(&query);
+                    if wake.advertise {
+                        request = request.timeout(Duration::from_secs(20));
+                    }
+                    let stream = request.send()?.error_for_status()?;
                     let mut line = String::new();
                     if BufReader::new(stream).read_line(&mut line)? == 0 {
                         thread::sleep(Duration::from_secs(1));
@@ -151,6 +159,76 @@ impl Source {
                 Ok(events)
             }
         }
+    }
+}
+
+// The receive loop exclusively owns this lease. Only a successful inbox
+// check or an actual dispatch can publish state. Discovery is advisory, so
+// a write failure cannot change the outcome of a delivery or a cursor save.
+struct Advertisement<'a> {
+    wake: &'a Wake,
+    transport: TransportMode,
+    server: &'a str,
+    db: &'a Path,
+    active: Option<(Lease, LeaseState, Instant)>,
+    retry_after: Option<Instant>,
+}
+
+impl Advertisement<'_> {
+    fn publish(&mut self, state: LeaseState) {
+        if !self.wake.advertise {
+            return;
+        }
+        let now = Instant::now();
+        if self.retry_after.is_some_and(|until| now < until) {
+            return;
+        }
+        if let Some((_, old, confirmed)) = &self.active {
+            if *old == state && now.duration_since(*confirmed) < RENEW_INTERVAL {
+                return;
+            }
+        }
+        // A long-running handler can outlive its lease. Measure from the
+        // response so the old row has expired before replacing it.
+        let result = match self.active.take() {
+            Some((mut lease, _, confirmed)) if now.duration_since(confirmed) < LEASE_TTL => {
+                lease.update(state).map(|()| lease)
+            }
+            _ => Lease::register(
+                self.transport,
+                self.server,
+                self.db,
+                &self.wake.identity,
+                self.wake.room.as_deref(),
+                self.wake.thread.as_deref(),
+                state,
+            ),
+        };
+        match result {
+            Ok(lease) => self.active = Some((lease, state, Instant::now())),
+            Err(_) => self.degraded(),
+        }
+    }
+
+    fn degraded(&mut self) {
+        // A lost response may hide a committed write. Do not double-count
+        // this receiver by immediately registering another instance.
+        self.retry_after = Some(Instant::now() + LEASE_TTL);
+        eprintln!("Receiver discovery degraded. An advertisement may persist until expiry.");
+    }
+
+    fn withdraw(&mut self) {
+        if let Some((lease, _, confirmed)) = self.active.take() {
+            if confirmed.elapsed() < LEASE_TTL && lease.withdraw().is_err() {
+                self.degraded();
+            }
+        }
+    }
+}
+
+impl Drop for Advertisement<'_> {
+    fn drop(&mut self) {
+        self.withdraw();
     }
 }
 
@@ -178,15 +256,28 @@ impl Wake {
         }
         let limit = if self.once { Some(1) } else { self.max_wakes };
         let mut delivered = 0;
+        let mut advertisement = Advertisement {
+            wake: self,
+            transport,
+            server,
+            db,
+            active: None,
+            retry_after: None,
+        };
         eprintln!(
             "Listening for direct events for {} after seq {}",
             self.identity, progress.seq
         );
         loop {
             let after = progress.seq;
-            let events = match source.page(self, after) {
+            let events = match source.page(self, after, || {
+                if progress.pending.is_none() {
+                    advertisement.publish(LeaseState::Ready);
+                }
+            }) {
                 Ok(events) => events,
                 Err(err) if retryable(&err) => {
+                    advertisement.withdraw();
                     eprintln!(
                         "Wake connection interrupted after seq {after}, retrying in 1s: {err}"
                     );
@@ -219,6 +310,7 @@ impl Wake {
                     "pending event is no longer eligible for dispatch"
                 );
                 if dispatch {
+                    advertisement.publish(LeaseState::Busy);
                     // Record the attempt before crossing the process boundary. A
                     // crash or nonzero exit cannot prove whether the agent got it.
                     if let Some(file) = &cursor {

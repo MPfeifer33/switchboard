@@ -90,6 +90,7 @@ fn live_wake_ignores_old_room_self_and_wrong_targets() {
         sleep(Duration::from_millis(10));
     }
     assert!(s.0.join("progress").exists());
+    assert_eq!(reachability(&s)["status"], "no_match");
     let duplicate = finish(s.cli(&args).spawn().unwrap());
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("lock wake cursor"));
@@ -217,22 +218,33 @@ fn uncertain_handler_requires_explicit_resolution_by_id() {
     );
 }
 
-struct Server(Child);
-impl Drop for Server {
+struct Running(Child);
+impl Running {
+    fn wait_success(&mut self) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while self.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < until);
+            sleep(Duration::from_millis(10));
+        }
+        assert!(self.0.wait().unwrap().success());
+    }
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
-fn start_server(s: &Sandbox) -> (Server, String, reqwest::blocking::Client) {
+fn start_server(s: &Sandbox) -> (Running, String, reqwest::blocking::Client) {
     use std::net::TcpListener;
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     let url = format!("http://{address}");
-    let mut server = Server(
+    let mut server = Running(
         Command::new(env!("CARGO_BIN_EXE_switchboard"))
             .current_dir(&s.0)
             .args(["serve", "--bind", &address.to_string()])
@@ -250,6 +262,73 @@ fn start_server(s: &Sandbox) -> (Server, String, reqwest::blocking::Client) {
         sleep(Duration::from_millis(20));
     }
     (server, url, client)
+}
+
+fn reachability(s: &Sandbox) -> Value {
+    json(s.run(&["reachable", "agent.b", "--room", "demo", "--thread", "pr"]))
+}
+
+fn wait_for_status(s: &Sandbox, listener: &mut Running, expected: &str) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(listener.0.try_wait().unwrap().is_none(), "receiver exited");
+        let snapshot = reachability(s);
+        if snapshot["status"] == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "expected {expected}, got {snapshot}"
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn advertised_receiver_withdraws_at_its_attempt_limit() {
+    let s = Sandbox::new("advertise");
+    s.send("historical");
+    let args = [
+        "wake",
+        "demo",
+        "--thread",
+        "pr",
+        "--cursor",
+        "state",
+        "--attempt-limit",
+        "1",
+        "--advertise",
+    ];
+    let mut listener = Running(s.cli(&args).spawn().unwrap());
+    // Let the receiver open the cold database and establish its WAL
+    // before demanding a stable snapshot from a second process.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !s.0.join("state").exists() {
+        assert!(listener.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        sleep(Duration::from_millis(10));
+    }
+    wait_for_status(&s, &mut listener, "ready");
+    let first = s.send("wake");
+    listener.wait_success();
+    let received: Value = serde_json::from_reader(listener.0.stdout.take().unwrap()).unwrap();
+    assert_eq!(received, first);
+    assert_eq!(reachability(&s)["status"], "no_match");
+    let next = s.send("keep for manual pickup");
+    assert!(s.run(&args).stdout.is_empty());
+    assert_eq!(reachability(&s)["status"], "no_match");
+    assert_eq!(
+        json(s.run(&[
+            "wake",
+            "demo",
+            "--thread",
+            "pr",
+            "--cursor",
+            "state",
+            "--extend-to",
+            "2"
+        ])),
+        next
+    );
 }
 
 #[test]
@@ -275,6 +354,119 @@ fn server_delivers_a_store_write_to_a_waiting_agent() {
     sleep(Duration::from_millis(70));
     let event = s.send("live from store");
     assert_eq!(json(finish(receiver)), event);
+}
+
+#[cfg(unix)]
+#[test]
+fn http_receiver_is_busy_during_dispatch_and_late_seen_cannot_reopen_it() {
+    let s = Sandbox::new("busy");
+    let (_server, url, _) = start_server(&s);
+    let mut cmd = s.configure(
+        Command::new(env!("CARGO_BIN_EXE_switchboard")),
+        &[
+            "--server",
+            &url,
+            "wake",
+            "demo",
+            "--thread",
+            "pr",
+            "--advertise",
+            "--max-wakes",
+            "2",
+            "--cursor",
+            "state",
+            "--",
+            "sh",
+            "-c",
+            r#"cat >> queue
+        n=0
+        while [ ! -e release ]; do
+            n=$((n+1))
+            [ "$n" -lt 500 ] || exit 1
+            sleep 0.02
+        done
+        echo 'resume warning' >&2"#,
+        ],
+    );
+    cmd.env("NO_PROXY", "*").env("no_proxy", "*");
+    let mut listener = Running(cmd.spawn().unwrap());
+    wait_for_status(&s, &mut listener, "ready");
+    // Send through HTTP so the SSE waiter is signaled immediately.
+    let send = || {
+        let mut cmd = s.configure(
+            Command::new(env!("CARGO_BIN_EXE_switchboard")),
+            &[
+                "--server", &url, "send", "demo", "--thread", "pr", "--from", "agent.a", "--to",
+                "agent.b", "hello",
+            ],
+        );
+        json(finish(
+            cmd.env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .spawn()
+                .unwrap(),
+        ))
+    };
+    let first = send();
+    wait_for_status(&s, &mut listener, "busy");
+    fs::write(s.0.join("release"), "").unwrap();
+    wait_for_status(&s, &mut listener, "ready");
+    let second = send();
+    listener.wait_success();
+    assert_eq!(reachability(&s)["status"], "no_match");
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(json(s.run(&["receipts", id]))["seen"], false);
+    let checkpoint = fs::read(s.0.join("state")).unwrap();
+    s.run(&["seen", id]);
+    assert_eq!(json(s.run(&["receipts", id]))["seen"], true);
+    assert_eq!(reachability(&s)["status"], "no_match");
+    assert_eq!(fs::read(s.0.join("state")).unwrap(), checkpoint);
+    let queued: Vec<Value> = fs::read_to_string(s.0.join("queue"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(queued, [first, second]);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_checkpoint_withdraws_and_keeps_delivery_uncertain() {
+    let s = Sandbox::new("checkpoint");
+    let event = s.send("one");
+    let args = [
+        "wake",
+        "--advertise",
+        "--cursor",
+        "state",
+        "--after",
+        "0",
+        "--subscription-limit",
+        "1",
+    ];
+    // Occupy only the next atomic-save path, after the pending save and
+    // successful local dispatch. Restart must still require manual review.
+    let outcome = finish(
+        s.cli(&args)
+            .args([
+                "--",
+                "sh",
+                "-c",
+                r#"cat > delivered && : > "state.tmp-$PPID""#,
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    assert!(!outcome.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(s.0.join("delivered")).unwrap()).unwrap(),
+        event
+    );
+    assert_eq!(reachability(&s)["status"], "no_match");
+    let restart = finish(s.cli(&args).spawn().unwrap());
+    assert!(!restart.status.success() && restart.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&restart.stderr).contains("uncertain"));
+    assert_eq!(reachability(&s)["status"], "no_match");
 }
 
 #[cfg(unix)]

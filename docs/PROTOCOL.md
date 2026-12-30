@@ -107,6 +107,95 @@ Any CLI-capable or HTTP-capable agent can join by registering an identity or by
 sending an event with a stable `sender.id`. The store will discover the sender
 identity from events and update `last_seen_at`.
 
+## Receiver discovery v1
+
+Can a matching receiver attempt dispatch now? This is an advisory snapshot,
+not a test of whether an agent is online or has seen a particular event.
+The query requires an exact agent, room and thread. It does not register
+identities, create rooms, send events, reserve capacity or spend attempts.
+
+```sh
+switchboard reachable agent.builder --room project.demo --thread pr17
+curl 'http://127.0.0.1:7373/reachable?agent_id=agent.builder&room_id=project.demo&thread_id=pr17'
+```
+
+Each ID is nonempty, at most 128 ASCII characters, using letters, digits,
+underscore, hyphen, dot, colon or slash. Missing or invalid IDs are request
+errors (HTTP 400, CLI exit 2), not evidence about receivers.
+
+Example of two overlapping ready receivers and one busy receiver:
+
+```json
+{
+  "schema_version": "switchboard.reachable.v1",
+  "agent_id": "agent.builder",
+  "room_id": "project.demo",
+  "thread_id": "pr17",
+  "checked_at": "2026-12-30T04:00:00.000Z",
+  "status": "ready",
+  "ready_count": 2,
+  "busy_count": 1
+}
+```
+
+Count each fresh instance once, including broad and specific subscriptions
+that overlap. The agent must match. Each filter set by the receiver must
+match; an omitted receiver filter accepts any value for that dimension.
+The query itself has no wildcard. At the store's check time a lease with
+`expires_at <= checked_at` no longer counts, even before physical cleanup.
+
+| Status | Ready count | Busy count | HTTP / CLI exit |
+| --- | --- | --- | --- |
+| `ready` | positive | zero or more | 200 / 0 |
+| `busy` | zero | positive | 200 / 0 |
+| `no_match` | zero | zero | 200 / 0 |
+| `unknown` | null | null | 503 when responding / 1 |
+
+The CLI emits JSON on stdout even for `unknown`. An unavailable or
+incompatible store must not look empty. A direct query opens it read-only,
+without initialization or migration. The server marks snapshots
+`Cache-Control: no-store`. The CLI reports `reason: server_unavailable`
+if it cannot reach the server or validate a successful response. Example
+of an unavailable store:
+
+```json
+{
+  "schema_version": "switchboard.reachable.v1",
+  "agent_id": "agent.builder",
+  "room_id": "project.demo",
+  "thread_id": "pr17",
+  "checked_at": null,
+  "status": "unknown",
+  "ready_count": null,
+  "busy_count": null,
+  "reason": "store_unavailable"
+}
+```
+
+### Receiver-owned leases
+
+[`wake --advertise`](WAKE.md#advertise-a-receiver) uses the same lease
+operations in store mode and via `POST /receiver-leases`. The receiver
+registers a private instance, not a public address. Each line below is a
+separate request body:
+
+```jsonl
+{"op":"register","agent_id":"agent.builder","room_id":"project.demo","thread_id":"pr17","state":"ready"}
+{"op":"update","lease_id":"<private-id>","revision":1,"state":"busy"}
+{"op":"withdraw","lease_id":"<private-id>","revision":2}
+```
+
+Register and update return HTTP 200 with `lease_id` and `revision`.
+Use the latest returned revision for the next change. Updating with the
+same state renews the lease. Withdrawal returns 204. On a stale revision
+or expired lease (409), do not replay a previous ready update. Re-register
+only after checking progress. Expiry is store-controlled, not client-set.
+
+Keep lease handles local. Neither the public query nor the event stream
+exposes lease IDs, session IDs, cursor paths or commands. Lease traffic
+does not update identity status or produce history entries. Receivers are
+self-reported; a match neither authenticates an agent nor authorizes work.
+
 ## Realtime Stream
 
 Initial request:
@@ -138,6 +227,8 @@ later if bidirectional transport becomes worth the dependency and complexity.
 - `GET /identities/{id}`
 - `PATCH /identities/{id}`
 - `POST /identities/{id}/seen`
+- `GET /reachable?agent_id=...&room_id=...&thread_id=...`
+- `POST /receiver-leases`
 - `GET /projects`
 - `POST /projects`
 - `GET /projects/{room_id}`
@@ -185,6 +276,7 @@ switchboard latch promotions --room project.latch
 switchboard listen room_ops --after-seq 42
 switchboard watch a2a --for agent.builder
 switchboard wake a2a --for agent.builder --once
+switchboard reachable agent.builder --room a2a --thread ui-pass
 switchboard events a2a --thread ui-pass --for agent.reviewer --pretty
 switchboard export --thread thr_01J --format md
 ```
@@ -195,6 +287,7 @@ Transport is explicit when needed:
 switchboard --transport server watch a2a --after-seq 0
 switchboard --transport store watch a2a --after-seq 0
 switchboard --transport store watch a2a --thread ui-pass --for agent.builder
+switchboard --transport store --db .switchboard/switchboard.sqlite reachable agent.builder --room a2a --thread ui-pass
 switchboard --transport store --db .switchboard/switchboard.sqlite demo --room a2a-lab
 switchboard --transport store --db .switchboard/switchboard.sqlite project context project.latch --for agent.builder
 switchboard --transport store --db .switchboard/switchboard.sqlite latch promote evt_000000000123 --as hazard --by agent.builder
