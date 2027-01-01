@@ -1,0 +1,15 @@
+[Unit]
+Description=Forward the local Switchboard hub to loopback on %i over SSH
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/ssh -NT -S none -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o ForwardAgent=no -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
+    -R 127.0.0.1:7373:127.0.0.1:7373 %i
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

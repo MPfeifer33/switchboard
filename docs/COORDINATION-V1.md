@@ -51,6 +51,9 @@ They provide no confidentiality.
 
 - The limit is per section, from 1 to 20, default 5. Check `omitted` before
   concluding that an older decision or task is absent.
+- The `recovery` reminder applies after interruption. Read the full task
+  lifecycle when `note_truncated` is true. [Checkpoint fields](TASKS.md#recover-interrupted-work)
+  are bounded at write time and shown in full. Recheck prior holds before continuing.
 - Blocked and review tasks come first. Notes, titles and completion evidence
   use the first line, up to 160 characters. The brief resolves prerequisites
   across owners before filtering. It includes up to eight prerequisite IDs

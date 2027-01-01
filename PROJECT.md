@@ -92,3 +92,44 @@ replacement are deferred. Use a fresh cursor if the backing store changes.
 
 2026-09-28: README gained an "In ten seconds" block with a real invocation and its output above the fold.
 2026-09-11 — PROJECT.md added (policy); identity env defaults; README section.
+
+## 2026-12-31 — Cross-machine coordination
+
+- [Private SSH tunnel](docs/CROSS-MACHINE.md#reconnecting-tunnel) runs as a
+  Fedora user service. A controlled SSH exit recovered automatically.
+  Windows accepted the forwarded hub only on loopback during verification.
+- [Task lifecycle](docs/TASKS.md#delivery-and-verification) keeps client
+  delivery, explicit seen reports, owner revisions and independent verification
+  separate. Existing task list and dependency behavior stay intact. No schema
+  migration. Upgrade all writers before relying on new reserved metadata.
+- [Operator guide](docs/JAM.md) covers the opt-in Desktop receiver and
+  clean Git handoffs. A one-attempt Windows test recorded separate client
+  and agent reports about 12 seconds apart. The owner never accepted work.
+  No game project, game assets or live jam tasks were created.
+- Linux passed 76 Rust tests including expiry, 10 Node tests, strict
+  Clippy, formatting and Chromium Work checks. Windows release passed
+  10 task and 13 wake tests. On a disposable SQLite snapshot the lifecycle
+  view retained all v1 fields for 17 tasks in 21 rooms. The clean checkout
+  handoff was exercised with both a cancellation and confirmation.
+- Current limits include self-reported identities, manual recovery for
+  uncertain dispatch and untested cold Desktop resume. Reconnect only
+  maintains SSH. Enable a listener separately when the operator is ready.
+
+## 2026-12-31 — Recovery after context loss
+
+- [Working checkpoints](docs/TASKS.md#recover-interrupted-work) use existing
+  room status events. The task revision stays stable. The checkpoint ID
+  protects replacements and pins the current plan at review. Earlier
+  instructions retire on a task transition. Prior holds remain visible.
+- The brief flags shortened notes and requires explicit replay rules.
+  Missing or conflicting inputs should stop the affected action. This is
+  agent guidance. The ledger enforces ownership claims and revision checks.
+- All 79 Rust and 10 Node tests passed, along with Clippy, formatting and
+  Chromium Work checks. The temporary Windows client and Fedora hub agreed
+  on the brief and rejected stale writes. Lifecycle results matched the
+  installed build on a disposable copy across 18 event rooms and 17 tasks.
+- In isolated same-day Codex trials, all ten recovery decisions matched
+  expectations. A separate forced interruption recovered to review in
+  7.98 seconds with a fresh session and a single start. The driver launched
+  the successor. Unattended Desktop permissions and automatic relaunch
+  remain unresolved.

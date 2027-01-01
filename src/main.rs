@@ -190,7 +190,15 @@ enum Command {
         #[arg(long)]
         pretty: bool,
     },
-    #[command(about = "Check the first reported seen receipt for a direct event")]
+    /// Report that the target client accepted a direct event.
+    Delivered {
+        event_id: String,
+        #[arg(long = "from", env = "SWITCHBOARD_IDENTITY")]
+        from_id: String,
+        #[arg(long)]
+        pretty: bool,
+    },
+    #[command(about = "Check independent delivery and seen receipts for a direct event")]
     Receipts {
         event_id: String,
         #[arg(long)]
@@ -1173,7 +1181,19 @@ fn main() -> Result<()> {
             &args.server,
             &args.db,
             &event_id,
-            Some(from_id),
+            Some((from_id, receipt::Kind::Seen)),
+            pretty,
+        ),
+        Command::Delivered {
+            event_id,
+            from_id,
+            pretty,
+        } => receipt::cli(
+            args.transport,
+            &args.server,
+            &args.db,
+            &event_id,
+            Some((from_id, receipt::Kind::Delivered)),
             pretty,
         ),
         Command::Receipts { event_id, pretty } => receipt::cli(
@@ -1366,6 +1386,7 @@ async fn serve(bind: String, db_path: PathBuf, lan: bool) -> Result<()> {
             "/events/{event_id}/seen",
             get(receipt::get).post(receipt::post),
         )
+        .route("/events/{event_id}/delivered", post(receipt::delivered))
         .route("/reachable", get(discovery::reachable))
         .route("/receiver-leases", post(discovery::change))
         .route("/stream", get(stream_events))
@@ -2616,7 +2637,7 @@ impl Store {
 
     fn append_event(&self, req: CreateEventRequest) -> Result<SwitchEvent> {
         if let Some(meta) = &req.meta {
-            for key in ["task_v1", "scope_v1"] {
+            for key in ["task_v1", "scope_v1", "verification_v1"] {
                 if meta.get(key).is_some() {
                     return Err(anyhow!("meta.{key} is reserved for managed records"));
                 }
@@ -2624,7 +2645,7 @@ impl Store {
         }
         if req.meta.as_ref().is_some_and(receipt::has_marker) {
             return Err(anyhow!(
-                "meta.seen_event_id is reserved for the seen endpoint"
+                "meta.seen_event_id and meta.delivered_event_id are reserved for receipts"
             ));
         }
         self.insert_event(req)
@@ -5200,7 +5221,7 @@ esac
     #[test]
     fn raw_events_cannot_create_managed_state() -> Result<()> {
         let store = Store::open(FsPath::new(":memory:"))?;
-        for field in ["task_v1", "scope_v1"] {
+        for field in ["task_v1", "scope_v1", "verification_v1"] {
             let request = serde_json::from_value(json!({
                 "room_id": "demo", "thread_id": "pr", "type": "task",
                 "text": "untrusted", "meta": { (field): null }

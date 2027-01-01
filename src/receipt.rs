@@ -1,4 +1,4 @@
-//! Explicit, self-reported observations. Neither dispatch nor recovery writes receipts.
+//! Independent client and agent reports. A delivery never implies a read.
 use crate::{
     default_display_name, event_from_row, event_id, event_select_sql, is_sqlite_not_found,
     print_json, seq_from_event_id, trim_server, with_store, AppState, CreateEventRequest,
@@ -16,19 +16,56 @@ use serde_json::{json, Value};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SeenRequest {
+pub(crate) struct ReceiptRequest {
     from: String,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ReceiptReport {
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    Delivered,
+    Seen,
+}
+
+impl Kind {
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Seen => "seen",
+        }
+    }
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered_event_id",
+            Self::Seen => "seen_event_id",
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReceiptReport {
     event_id: String,
+    pub(crate) state: &'static str,
+    queued_at: String,
+    delivered: bool,
+    delivery: Option<SwitchEvent>,
     seen: bool,
     receipt: Option<SwitchEvent>,
 }
 
+impl ReceiptReport {
+    // Keep dashboard and brief rows bounded even if legacy receipt bodies are large.
+    pub(crate) fn summary(&self) -> Value {
+        let stamp = |e: &SwitchEvent| json!({"event_id": e.id, "at": e.created_at});
+        json!({
+            "event_id": self.event_id, "queued_at": self.queued_at, "state": self.state,
+            "delivered": self.delivered, "delivery": self.delivery.as_ref().map(stamp),
+            "seen": self.seen, "receipt": self.receipt.as_ref().map(stamp),
+        })
+    }
+}
+
 pub(crate) fn has_marker(meta: &Value) -> bool {
-    meta.get("seen_event_id").is_some()
+    meta.get("seen_event_id").is_some() || meta.get("delivered_event_id").is_some()
 }
 
 impl Store {
@@ -42,19 +79,19 @@ impl Store {
         ensure!(!has_marker(&source.meta), "cannot acknowledge a receipt");
         ensure!(
             source.target.kind == "agent",
-            "seen requires a direct agent target"
+            "receipt requires a direct agent target"
         );
         Ok(source)
     }
 
     // Keep append-only history intact. Older writers may have appended duplicate
     // or misrouted markers, so validate the complete envelope before taking one.
-    fn first_seen(&self, source: &SwitchEvent) -> Result<Option<SwitchEvent>> {
+    fn first_receipt(&self, source: &SwitchEvent, kind: Kind) -> Result<Option<SwitchEvent>> {
         let sql = event_select_sql(
             "WHERE room_id = ?1 AND thread_id IS ?2 AND seq > ?3
                AND sender_kind = 'agent' AND sender_id = ?4
                AND target_kind = 'room' AND target_id = ?1 AND event_type = 'status'
-               AND CASE WHEN json_valid(meta_json) THEN json_extract(meta_json, '$.seen_event_id') END = ?5
+               AND CASE WHEN json_valid(meta_json) THEN json_extract(meta_json, ?6) END = ?5
              ORDER BY seq LIMIT 1",
         );
         Ok(self
@@ -66,7 +103,8 @@ impl Store {
                     source.thread_id,
                     source.seq,
                     source.target.id,
-                    source.id
+                    source.id,
+                    format!("$.{}", kind.marker())
                 ],
                 event_from_row,
             )
@@ -74,24 +112,42 @@ impl Store {
     }
 
     fn receipts(&self, id: &str) -> Result<ReceiptReport> {
+        let tx = self.conn.unchecked_transaction()?;
         let source = self.direct_source(id)?;
-        let receipt = self.first_seen(&source)?;
+        let report = self.receipt_report(&source)?;
+        tx.commit()?;
+        Ok(report)
+    }
+
+    pub(crate) fn receipt_report(&self, source: &SwitchEvent) -> Result<ReceiptReport> {
+        let receipt = self.first_receipt(source, Kind::Seen)?;
+        let delivery = self.first_receipt(source, Kind::Delivered)?;
         Ok(ReceiptReport {
-            event_id: source.id,
+            event_id: source.id.clone(),
+            queued_at: source.created_at.clone(),
+            state: if receipt.is_some() {
+                "seen"
+            } else if delivery.is_some() {
+                "delivered"
+            } else {
+                "queued"
+            },
+            delivered: delivery.is_some(),
+            delivery,
             seen: receipt.is_some(),
             receipt,
         })
     }
 
-    fn record_seen(&self, id: &str, from: &str) -> Result<SwitchEvent> {
+    pub(crate) fn record_receipt(&self, id: &str, from: &str, kind: Kind) -> Result<SwitchEvent> {
         // Serialize the lookup and insert across both HTTP and direct SQLite writers.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let source = self.direct_source(id)?;
         ensure!(
             source.target.id == from,
-            "only the addressed agent can report seen"
+            "only the addressed agent can report a receipt"
         );
-        if let Some(receipt) = self.first_seen(&source)? {
+        if let Some(receipt) = self.first_receipt(&source, kind)? {
             tx.commit()?;
             return Ok(receipt);
         }
@@ -118,9 +174,12 @@ impl Store {
                 display_name,
             }),
             target: None, // Stored as a room event, outside every agent wake inbox.
-            body: Some(json!({"text": format!("Reported seeing {id}")})),
-            meta: Some(json!({"seen_event_id": id})),
-            text: None,
+            body: None,
+            meta: Some(json!({(kind.marker()): id})),
+            text: Some(match kind {
+                Kind::Seen => format!("Reported seeing {id}"),
+                Kind::Delivered => format!("Client accepted {id}"),
+            }),
         })?;
         tx.commit()?;
         Ok(receipt)
@@ -136,11 +195,25 @@ pub(crate) async fn get(State(state): State<AppState>, Path(id): Path<String>) -
 pub(crate) async fn post(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<SeenRequest>,
+    Json(req): Json<ReceiptRequest>,
 ) -> Response {
-    with_store(&state, |store| store.record_seen(&id, &req.from))
-        .map(Json)
-        .into_response()
+    with_store(&state, |store| {
+        store.record_receipt(&id, &req.from, Kind::Seen)
+    })
+    .map(Json)
+    .into_response()
+}
+
+pub(crate) async fn delivered(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ReceiptRequest>,
+) -> Response {
+    with_store(&state, |store| {
+        store.record_receipt(&id, &req.from, Kind::Delivered)
+    })
+    .map(Json)
+    .into_response()
 }
 
 pub(crate) fn cli(
@@ -148,7 +221,7 @@ pub(crate) fn cli(
     server: &str,
     db: &std::path::Path,
     id: &str,
-    from: Option<String>,
+    report: Option<(String, Kind)>,
     pretty: bool,
 ) -> Result<()> {
     ensure!(
@@ -157,15 +230,16 @@ pub(crate) fn cli(
     );
     if transport == TransportMode::Store {
         let store = Store::open(db)?;
-        return match from {
-            Some(from) => print_json(&store.record_seen(id, &from)?, pretty),
+        return match report {
+            Some((from, kind)) => print_json(&store.record_receipt(id, &from, kind)?, pretty),
             None => print_json(&store.receipts(id)?, pretty),
         };
     }
-    let url = format!("{}/events/{id}/seen", trim_server(server));
+    let endpoint = report.as_ref().map_or("seen", |(_, k)| k.endpoint());
+    let url = format!("{}/events/{id}/{endpoint}", trim_server(server));
     let client = reqwest::blocking::Client::new();
-    let response = match from {
-        Some(from) => client.post(url).json(&SeenRequest { from }),
+    let response = match report {
+        Some((from, _)) => client.post(url).json(&ReceiptRequest { from }),
         None => client.get(url),
     }
     .send()?;
@@ -215,7 +289,10 @@ mod tests {
         let first = store.insert_event(serde_json::from_value(marker.clone())?)?;
         let second = store.insert_event(serde_json::from_value(marker)?)?;
         assert_eq!(store.receipts(&source.id)?.receipt.unwrap().id, first.id);
-        assert_eq!(store.record_seen(&source.id, "reviewer")?.id, first.id);
+        assert_eq!(
+            store.record_receipt(&source.id, "reviewer", Kind::Seen)?.id,
+            first.id
+        );
         assert_eq!(store.latest_seq()?, second.seq);
         Ok(())
     }
@@ -227,7 +304,9 @@ mod tests {
         let source = store.append_event(serde_json::from_value(json!({
             "room_id": "demo", "target": {"kind": "agent", "id": "reviewer"}, "text": "test"
         }))?)?;
-        assert!(store.record_seen(&source.id, "reviewer").is_err());
+        assert!(store
+            .record_receipt(&source.id, "reviewer", Kind::Seen)
+            .is_err());
         assert_eq!(store.identity_by_id("reviewer")?.kind, "human");
         assert!(!store.receipts(&source.id)?.seen);
         Ok(())

@@ -15,8 +15,9 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
-            "switchboard-contract-{}-{}",
+            "switchboard-contract-{}-{:?}-{}",
             std::process::id(),
+            std::thread::current().id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         ));
         fs::create_dir(&path).unwrap();

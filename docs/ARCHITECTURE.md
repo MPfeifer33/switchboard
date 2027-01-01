@@ -148,7 +148,9 @@ Explicit.
 
 - Bind: configured LAN interface or `0.0.0.0`.
 - Requires admin acknowledgement in config or CLI flag.
-- Tokens required for all clients.
+- Token authentication is a design goal. The current server does not
+  enforce it. Use [a private SSH tunnel](CROSS-MACHINE.md) between trusted
+  machines and keep the server on loopback.
 
 ## Runtime Independence
 

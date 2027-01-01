@@ -39,6 +39,9 @@ pub(crate) struct Wake {
     /// Publish temporary receiver availability while this wake loop is progressing.
     #[arg(long)]
     advertise: bool,
+    /// Report client acceptance after a successful handler exit. Never reports seen.
+    #[arg(long, requires = "command")]
+    report_delivered: bool,
     /// Stop after N deliveries across this listener (including replays).
     #[arg(long, conflicts_with = "once", value_parser = clap::value_parser!(u64).range(1..))]
     max_wakes: Option<u64>,
@@ -91,6 +94,23 @@ impl Source {
                 )
             }
         })
+    }
+
+    fn report_delivery(&self, id: &str, from: &str) -> Result<()> {
+        match self {
+            Self::Store(store) => {
+                store.record_receipt(id, from, crate::receipt::Kind::Delivered)?;
+            }
+            Self::Server { client, url } => {
+                client
+                    .post(format!("{url}/events/{id}/delivered"))
+                    .timeout(Duration::from_secs(5))
+                    .json(&serde_json::json!({"from":from}))
+                    .send()?
+                    .error_for_status()?;
+            }
+        }
+        Ok(())
     }
 
     fn latest(&self) -> Result<i64> {
@@ -330,6 +350,15 @@ impl Wake {
                 if let Some(file) = &cursor {
                     file.save(&progress)?;
                 }
+                // Never retry a successful dispatch just because its receipt was lost.
+                if dispatch && self.report_delivered {
+                    if let Err(err) = source.report_delivery(&event.id, &self.identity) {
+                        eprintln!(
+                            "Handler accepted {} but delivery receipt is unconfirmed: {err}",
+                            event.id
+                        );
+                    }
+                }
                 if progress.exhausted() || limit == Some(delivered) {
                     return Ok(());
                 }
@@ -489,9 +518,11 @@ impl<'a> Cursor<'a> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Windows cannot lock an append-only handle. Keep the lock file intact.
         let lock = File::options()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(path.with_added_extension("lock"))?;
         lock.try_lock()
             .with_context(|| format!("cannot lock wake cursor {}", path.display()))?;

@@ -504,3 +504,304 @@ fn inconsistent_legacy_snapshot_cannot_unlock_a_task() {
     f.reject(&accepted, "working", "agent.dev", &[]);
     assert!(f.handoffs().is_empty());
 }
+
+#[test]
+fn task_lifecycle_tracks_handoff_receipts_progress_and_independent_verification() {
+    let f = Fixture::new();
+    let server = Server::start(&f);
+    let view = || {
+        let args = ["task", "lifecycle", "demo", "--thread", "pr"];
+        let rows = f.run(&args);
+        assert_eq!(rows, parse(server.cli(&f).args(args).output().unwrap()));
+        rows[0].clone()
+    };
+    let assigned = f.run(&[
+        "task",
+        "assign",
+        "demo",
+        "build",
+        "--thread",
+        "pr",
+        "--from",
+        "agent.lead",
+        "--owner",
+        "agent.dev",
+        "--title",
+        "Build",
+        "--notify",
+    ]);
+    let msg = f.handoffs().pop().unwrap();
+    let id = string(&msg, "id");
+    assert_eq!(view()["lifecycle"], "queued");
+    assert_eq!(view()["notification"]["event_id"], id);
+    f.run(&["delivered", id, "--from", "agent.dev"]);
+    assert_eq!(view()["lifecycle"], "delivered");
+    assert_eq!(view()["status"], "assigned");
+    f.run(&["seen", id, "--from", "agent.dev"]);
+    assert_eq!(view()["lifecycle"], "seen");
+    let mut task = assigned;
+    for state in ["accepted", "working", "blocked", "working", "review"] {
+        task = f.update(&task, state, &["--note", "fixture"]);
+        assert_eq!(view()["lifecycle"], state);
+        assert_eq!(view()["notification"]["state"], "seen");
+    }
+    let verify = |t: &Value, by: &str, evidence: &str| {
+        server
+            .cli(&f)
+            .args([
+                "task",
+                "verify",
+                "demo",
+                "build",
+                "--thread",
+                "pr",
+                "--from",
+                by,
+                "--expect",
+                string(t, "event_id"),
+                "--evidence",
+                evidence,
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(!verify(&task, "agent.qa", "premature").status.success());
+    let done = f.update(&task, "complete", &["--evidence", "built"]);
+    assert_eq!(view()["lifecycle"], "completed");
+    for (t, by, evidence) in [
+        (&task, "agent.qa", "stale"),
+        (&done, "agent.dev", "self"),
+        (&done, "agent.qa", " "),
+    ] {
+        assert!(!verify(t, by, evidence).status.success());
+    }
+    let verified = parse(verify(&done, "agent.qa", "independent smoke pass"));
+    assert_eq!(verified, view());
+    assert_eq!(verified["verification"]["by"], "agent.qa");
+    assert_eq!(
+        verified["verification"]["evidence"],
+        "independent smoke pass"
+    );
+    assert_eq!(verified["evidence"], "built");
+    assert_eq!(verified["lifecycle"], "verified");
+    assert!(!verify(&done, "agent.qa", "again").status.success());
+    assert_eq!(f.handoffs().len(), 1);
+    let brief = f.run(&["brief", "demo", "--thread", "pr"]);
+    assert_eq!(brief["tasks"][0]["lifecycle"], "verified");
+}
+
+#[test]
+fn delayed_handoff_receipts_do_not_change_owner_progress() {
+    let f = Fixture::new();
+    let parent = f.reviewed("main");
+    let child = f.run(&[
+        "task",
+        "assign",
+        "demo",
+        "child",
+        "--thread",
+        "pr",
+        "--from",
+        "agent.lead",
+        "--owner",
+        "agent.dev",
+        "--title",
+        "Dependent",
+        "--depends-on",
+        "main",
+        "--notify",
+    ]);
+    let view = || f.run(&["task", "lifecycle", "demo"])[0].clone();
+    assert_eq!(view()["lifecycle"], "assigned");
+    assert!(f.handoffs().is_empty());
+    let accepted = f.update(&child, "accepted", &[]);
+    let completed = f.update(&parent, "complete", &["--evidence", "record"]);
+    assert_eq!(f.handoffs().len(), 1);
+    assert_eq!(view()["notification"]["state"], "queued");
+    let working = f.update(&accepted, "working", &[]);
+    let id = view()["notification"]["event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let seen = f.run(&["seen", &id, "--from", "agent.dev"]);
+    let delivered = f.run(&["delivered", &id, "--from", "agent.dev"]);
+    let task = view();
+    assert_eq!(task["event_id"], working["event_id"]);
+    assert_eq!(task["lifecycle"], "working");
+    assert_eq!(task["notification"]["state"], "seen");
+    assert_eq!(
+        task["notification"]["delivery"]["event_id"],
+        delivered["id"]
+    );
+    assert_eq!(task["notification"]["receipt"]["event_id"], seen["id"]);
+    f.run(&[
+        "task",
+        "verify",
+        "demo",
+        "main",
+        "--thread",
+        "pr",
+        "--from",
+        "human.operator",
+        "--expect",
+        string(&completed, "event_id"),
+        "--evidence",
+        "checked",
+    ]);
+    assert_eq!(f.handoffs().len(), 1);
+}
+
+#[test]
+fn brief_requires_an_explicit_restart_rule_and_marks_incomplete_notes() {
+    let f = Fixture::new();
+    let t = f.update(&f.assign("export", &[]), "accepted", &[]);
+    let note = "Committed through row 344. Scanned through 381.\nRelease HOLD.";
+    let working = f.update(&t, "working", &["--note", note]);
+    let args = ["brief", "demo", "--thread", "pr", "--for", "agent.dev"];
+    let view = f.run(&args);
+    assert_eq!(view["tasks"][0]["note_truncated"], true);
+    assert_eq!(view["tasks"][0]["note"], note.lines().next().unwrap());
+    let guard = view["recovery"].as_str().unwrap();
+    for term in ["committed", "explicit replay policy", "UNKNOWN", "hold"] {
+        assert!(guard.contains(term));
+    }
+    let server = Server::start(&f);
+    assert_eq!(parse(server.cli(&f).args(args).output().unwrap()), view);
+    assert_eq!(f.run(&["task", "lifecycle", "demo"])[0]["note"], note);
+    let blocked = f.update(&working, "blocked", &["--note", &"🦀".repeat(161)]);
+    assert_eq!(f.run(&args)["tasks"][0]["note_truncated"], true);
+    f.update(&blocked, "working", &["--note", "Short note"]);
+    assert_eq!(f.run(&args)["tasks"][0]["note_truncated"], false);
+}
+
+#[test]
+fn checkpoints_are_owner_only_and_bound_to_one_working_revision() {
+    let f = Fixture::new();
+    let server = Server::start(&f);
+    let t = f.update(&f.assign("export", &[]), "accepted", &[]);
+    let save = |task: &Value, from: &str, policy: &str, previous: Option<&str>| {
+        let mut cmd = server.cli(&f);
+        cmd.args([
+            "task",
+            "checkpoint",
+            "demo",
+            "export",
+            "--thread",
+            "pr",
+            "--from",
+            from,
+            "--expect",
+            string(task, "event_id"),
+            "--committed",
+            "row 344",
+            "--replay-policy",
+            policy,
+            "--holds",
+            "Release HOLD",
+            "--verify-with",
+            "MULBERRY-91",
+        ]);
+        if let Some(id) = previous {
+            cmd.args(["--previous", id]);
+        }
+        cmd.output().unwrap()
+    };
+    let policy = "Replay the last five committed rows inclusively";
+    let owner = "agent.dev";
+    assert!(!save(&t, owner, policy, None).status.success());
+    let working = f.update(&t, "working", &[]);
+    assert!(!save(&working, "agent.b", policy, None).status.success());
+    assert!(!save(&working, owner, " ", None).status.success());
+    assert!(!save(&working, owner, &"a".repeat(161), None)
+        .status
+        .success());
+    let first = parse(save(&working, owner, policy, None));
+    let brief = || f.run(&["brief", "demo", "--thread", "pr", "--for", owner]);
+    let task = &brief()["tasks"][0];
+    assert_eq!(task["checkpoint"], first);
+    assert_eq!(first["committed"], "row 344");
+    assert_eq!(first["replay_policy"], policy);
+    assert_eq!(first["verify_with"], "MULBERRY-91");
+    assert_eq!(first["task_event_id"], working["event_id"]);
+    assert_eq!(task["event_id"], working["event_id"]);
+    assert!(!save(&working, owner, policy, None).status.success());
+    let prior = Some(string(&first, "event_id"));
+    let second = parse(save(&working, owner, "Repeat last four rows", prior));
+    assert!(!save(&working, owner, policy, prior).status.success());
+    assert_eq!(brief()["tasks"][0]["checkpoint"], second);
+    let blocked = f.update(&working, "blocked", &["--note", "Verifier offline"]);
+    let resumed = f.update(&blocked, "working", &[]);
+    let view = brief();
+    let row = &view["tasks"][0];
+    assert!(row.get("checkpoint").is_none());
+    assert_eq!(row["prior_checkpoint"]["holds"], "Release HOLD");
+    assert!(!view.to_string().contains("Repeat last four rows"));
+    assert!(!save(&working, owner, policy, None).status.success());
+    let fresh = parse(save(&resumed, owner, policy, None));
+    assert_eq!(brief()["tasks"][0]["checkpoint"], fresh);
+    assert_eq!(f.run(&["events", "demo"]).as_array().unwrap().len(), 8);
+    assert!(f.handoffs().is_empty());
+}
+
+#[test]
+fn racing_checkpoints_have_one_winner_and_review_must_match_it() {
+    let f = Fixture::new();
+    let server = Server::start(&f);
+    let t = f.update(&f.assign("build", &[]), "accepted", &[]);
+    let t = f.update(&t, "working", &[]);
+    let args = [
+        "task",
+        "checkpoint",
+        "demo",
+        "build",
+        "--thread",
+        "pr",
+        "--from",
+        "agent.dev",
+        "--expect",
+        string(&t, "event_id"),
+        "--committed",
+        "artifacts A and B",
+        "--replay-policy",
+        "Validate B before continuing",
+        "--holds",
+        "No publishing",
+    ];
+    let barrier = std::sync::Barrier::new(2);
+    let run = |mut cmd: Command| {
+        barrier.wait();
+        cmd.args(args).output().unwrap()
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| run(server.cli(&f)));
+        let b = run(f.cli());
+        (a.join().unwrap(), b)
+    });
+    let (saved, rejected) = if a.status.success() {
+        (parse(a), b)
+    } else {
+        (parse(b), a)
+    };
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("checkpoint changed"));
+    let first = string(&saved, "event_id");
+    let latest = parse(
+        f.cli()
+            .args(args)
+            .args(["--previous", first])
+            .output()
+            .unwrap(),
+    );
+    f.reject(&t, "review", "agent.dev", &[]);
+    f.reject(&t, "review", "agent.dev", &["--checkpoint", first]);
+    let next = parse(
+        server
+            .cli(&f)
+            .args(update_args(&t, "review", "agent.dev"))
+            .args(["--checkpoint", string(&latest, "event_id")])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(next["status"], "review");
+    assert_eq!(f.run(&["events", "demo"]).as_array().unwrap().len(), 6);
+}

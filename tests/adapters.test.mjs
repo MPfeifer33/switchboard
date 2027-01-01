@@ -135,3 +135,21 @@ test("Pi forwards the scoped receiver budget once per subscription", { timeout: 
     assert.equal(args[args.indexOf(name)+1], value);
   }
 });
+
+test("Codex notification uses the selected desktop binary and keeps message text out of the prompt", t => {
+  const dir = mkdtempSync(join(tmpdir(), "switchboard-desktop-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binary = join(dir, "Desktop Codex");
+  writeFileSync(binary, `#!${process.execPath}
+    console.log(JSON.stringify(process.argv.slice(2)));
+  `, {mode:0o700});
+  const result = spawnSync(process.execPath, [resolve("adapters/wake.mjs"), "codex-notify", "session-1"], {
+    input: JSON.stringify(event), env: { PATH:dir, SWITCHBOARD_CODEX_BIN:binary }, encoding:"utf8",timeout:5000,
+  });
+  assert.equal(result.status,0,result.stderr);
+  const args = JSON.parse(result.stdout);
+  assert.deepEqual(args.slice(0,-1),["queue","--thread","session-1","--resume","--message"]);
+  assert.match(args.at(-1), /evt_000000000042/);
+  assert.match(args.at(-1), /seen/);
+  assert.doesNotMatch(args.at(-1),/HOME|wrong/);
+});

@@ -918,7 +918,8 @@
       source.addEventListener('switchboard.event', (msg) => {
         const event = JSON.parse(msg.data);
         if (event.room_id !== room) return;
-        if (event.meta?.task_v1 || event.meta?.scope_v1 || event.type === 'approval_request') {
+        if (event.meta?.task_v1 || event.meta?.scope_v1 || event.meta?.verification_v1 ||
+            event.meta?.seen_event_id || event.meta?.delivered_event_id || event.type === 'approval_request') {
           workView.changed();
         }
         render(event);

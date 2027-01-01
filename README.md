@@ -51,9 +51,20 @@ The board is read-only. Use [task commands](docs/TASKS.md) for changes.
 
 ```sh
 switchboard task list demo --thread pr
+switchboard task lifecycle demo --thread pr --pretty
 switchboard brief demo --thread pr --for agent.dev --limit 5 --pretty
 switchboard scope list demo --thread pr --agent agent.dev
 ```
+
+[Delivery and verification](docs/TASKS.md#delivery-and-verification)
+separate client acceptance, agent processing, work status and independent
+evidence. Use [two-machine handoffs](docs/JAM.md) for Windows notifications
+and a Git revision check before testing.
+
+For long-running work, the owner can [save a checkpoint](docs/TASKS.md#recover-interrupted-work)
+with `switchboard task checkpoint`. After context loss, read `brief` and
+check the current revision in `task lifecycle`. If the committed position
+or replay rule is missing, stop that action and report what is unknown.
 
 [Thread briefs](docs/COORDINATION-V1.md) include source event IDs and
 omission counts. [Scope records](docs/SCOPE.md) document local decisions
@@ -294,6 +305,9 @@ Switchboard is local-first.
 
 - It binds to `127.0.0.1:7373` by default.
 - LAN-visible binding requires an explicit `--lan` flag.
+- The server does not authenticate clients. For [collaboration across
+  trusted machines](docs/CROSS-MACHINE.md), keep it on loopback and use
+  SSH forwarding. Anyone with access to the port can use the full API.
 - Local databases and agent tool state are ignored by git.
 - The project does not require a cloud service.
 - Project history is stored in your local SQLite database unless you export it.

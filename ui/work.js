@@ -8,7 +8,8 @@ const workView = (() => {
   const owner = byId('work-owner');
   const colors = {
     blocked: 'var(--red)', review: 'var(--orange)', working: 'var(--teal)',
-    active: 'var(--teal)', accepted: 'var(--purple)', assigned: '#97bcff'
+    active: 'var(--teal)', accepted: 'var(--purple)', assigned: '#97bcff',
+    delivered: '#97bcff', seen: 'var(--purple)', verified: 'var(--teal)'
   };
   let currentRoom, snapshot, controller, timer;
 
@@ -42,12 +43,32 @@ const workView = (() => {
 
   function taskCard(t, completed) {
     const card = element('article', 'work-card');
-    card.append(line(t.title, t.status),
+    card.append(line(t.title, t.lifecycle || t.status),
       element('div', 'work-meta', [t.owner, t.thread_id, t.id].join(' · ')));
+    const n = t.notification;
+    if (n) {
+      const delivery = n.delivered ? 'Client accepted' : 'No delivery receipt';
+      const observation = n.seen ? 'Agent reported seen' : 'No seen receipt';
+      card.append(element('div', 'work-meta', [n.event_id, delivery, observation].join(' · ')));
+    }
     const waiting = t.depends_on.filter(id => !completed.has(t.thread_id + ' ' + id));
     if (waiting.length) card.append(element('div', 'work-wait', 'Waiting for ' + waiting.join(', ')));
     if (t.note) card.append(element('p', 'work-note', t.note));
+    const cp = t.checkpoint;
+    if (cp) {
+      card.append(element('div', 'work-meta', 'Checkpoint · ' + cp.event_id),
+        element('p', 'work-note', 'Committed · ' + cp.committed),
+        element('p', 'work-note', 'Replay · ' + cp.replay_policy));
+      if (cp.verify_with) card.append(element('p', 'work-note', 'Check · ' + cp.verify_with));
+      card.append(element('div', 'work-wait', 'Holds · ' + cp.holds));
+    } else if (t.prior_checkpoint) {
+      card.append(element('div', 'work-meta', 'Earlier checkpoint · ' + t.prior_checkpoint.event_id),
+        element('div', 'work-wait', 'Recheck prior holds · ' + t.prior_checkpoint.holds));
+    }
     if (t.evidence) card.append(element('p', 'work-note', 'Evidence · ' + t.evidence));
+    if (t.verification) {
+      card.append(element('p', 'work-note', 'Verified by ' + t.verification.by + ' · ' + t.verification.evidence));
+    }
     return card;
   }
 

@@ -23,7 +23,7 @@ let browser, service;
 try {
   let build = assign('build', 'agent.dev', 'Build the package');
   assign('qa', 'agent.qa', 'Test <img src=x>', '--depends-on', 'build');
-  for (const step of ['accepted', 'working', 'review']) build = advance(build, step);
+  for (const step of ['accepted', 'working']) build = advance(build, step);
   const scope = store('scope', 'issue', 'ops', '--agent', 'agent.dev', '--thread', 'trial',
     '--action', 'test', '--expires-at', new Date(Date.now() + 3600000).toISOString());
 
@@ -47,13 +47,35 @@ try {
   await page.getByRole('button', { name: 'Work', exact: true }).click();
   const board = page.locator('#work');
   await board.getByText('Waiting for build').waitFor();
+  const cp = store('task', 'checkpoint', 'ops', build.id, '--thread', 'trial',
+    '--from', build.owner, '--expect', build.event_id, '--committed', 'archive <img src=x>',
+    '--replay-policy', 'Validate the existing archive', '--holds', 'No publication',
+    '--verify-with', 'Compare hashes');
+  await board.getByText('Replay · Validate the existing archive').waitFor();
+  await board.getByText('Check · Compare hashes').waitFor();
+  await board.getByText('Holds · No publication').waitFor();
   assert.equal(await board.locator('img').count(), 0);
+  build = advance(build, 'review', '--checkpoint', cp.event_id);
+  await board.getByText('Recheck prior holds · No publication').waitFor();
+  assert.equal(await board.getByText('Replay · Validate the existing archive').count(), 0);
   await page.selectOption('#work-owner', 'agent.qa');
   assert.equal(await board.getByText('Build the package').count(), 0);
-  advance(build, 'complete', '--evidence', 'Test package ready');
+  build = advance(build, 'complete', '--evidence', 'Test package ready');
   await board.getByText('Waiting for build').waitFor({ state: 'detached' });
   await board.getByText('Test <img src=x>').waitFor();
+  await board.getByText('queued', { exact: true }).waitFor();
+  const handoff = store('events', 'ops', '--thread', 'trial').find(e => e.type === 'handoff');
+  store('delivered', handoff.id, '--from', 'agent.qa');
+  await board.getByText('delivered', { exact: true }).waitFor();
+  store('seen', handoff.id, '--from', 'agent.qa');
+  await board.getByText('seen', { exact: true }).waitFor();
   await page.selectOption('#work-owner', '');
+  await board.locator('summary').click();
+  await board.getByText('completed', {exact:true}).waitFor();
+  store('task', 'verify', 'ops', 'build', '--thread','trial', '--from', 'agent.qa',
+    '--expect', build.event_id, '--evidence', 'Windows passed');
+  await board.getByText('verified', {exact:true}).waitFor();
+  await board.getByText(/agent.qa.*Windows passed/).waitFor();
   store('scope', 'revoke', 'ops', '--thread', 'trial', '--id', scope.id);
   await board.getByText('revoked', { exact: true }).waitFor();
   await page.setViewportSize({ width: 390, height: 844 });

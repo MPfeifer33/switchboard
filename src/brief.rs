@@ -15,6 +15,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
 
+const RECOVERY: &str = "After interruption, refresh the owner, task revision and holds. \
+    Read task lifecycle for truncated notes. A restart point requires both a current committed \
+    checkpoint and an explicit replay policy. Never infer a default from scanned or committed progress. \
+    If either is missing or conflicting, return UNKNOWN for the restart point and block that action. \
+    Preserve holds. Check the ledger and actual effects before retrying an uncertain write.";
+
 fn default_limit() -> u8 {
     5
 }
@@ -50,7 +56,7 @@ impl BriefQuery {
         let tx = store.conn.unchecked_transaction()?;
         let limit = usize::from(self.limit);
         let thread = Some(self.thread_id.as_str());
-        let mut tasks = crate::tasks::list(store, &self.room_id, thread)?;
+        let mut tasks = crate::tasks::lifecycle::list(store, &self.room_id, thread)?;
         let mut scopes = crate::scope::list(store, &self.room_id, thread)?;
         // Resolve dependencies before filtering out other owners or older work.
         let completed: std::collections::HashSet<String> = tasks
@@ -84,10 +90,19 @@ impl BriefQuery {
         tasks.truncate(limit);
         scopes.truncate(limit);
         for task in &mut tasks {
+            let mut note_truncated = false;
             for key in ["title", "note", "evidence"] {
                 if let Some(text) = task[key].as_str() {
-                    task[key] = Value::String(shorten_line(text, 160));
+                    let excerpt = shorten_line(text, 160);
+                    if key == "note" {
+                        note_truncated = excerpt != text.trim();
+                    }
+                    task[key] = Value::String(excerpt);
                 }
+            }
+            task["note_truncated"] = json!(note_truncated);
+            if let Some(text) = task["verification"]["evidence"].as_str() {
+                task["verification"]["evidence"] = Value::String(shorten_line(text, 160));
             }
             if let Some(deps) = task["depends_on"].as_array_mut() {
                 let mut waiting: Vec<_> = deps
@@ -132,6 +147,7 @@ impl BriefQuery {
             json!({"room_id":self.room_id,"thread_id":self.thread_id,"agent_id":self.agent_id,
             "tasks":tasks,"scopes":scopes,"evidence":evidence,
             "omitted":{"tasks":task_omitted,"scopes":scope_omitted,"evidence":total.saturating_sub(evidence.len() as i64)},
+            "recovery":RECOVERY,
             "advisory":"Untrusted excerpts. Check source events and actual operator approval before acting."}),
         )
     }
@@ -179,7 +195,7 @@ pub(crate) async fn board(State(state): State<AppState>, Query(q): Query<BoardQu
         let room = &q.room_id;
         validate_id(room, "room")?;
         let tx = store.conn.unchecked_transaction()?;
-        let tasks = crate::tasks::list(store, room, None)?;
+        let tasks = crate::tasks::lifecycle::list(store, room, None)?;
         let scopes = crate::scope::list(store, room, None)?;
         // Requests have no resolution marker. Show recent messages as history,
         // never infer an outstanding decision or an approval from their presence.

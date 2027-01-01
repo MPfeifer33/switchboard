@@ -76,6 +76,31 @@ fn json(output: Output) -> Value {
 }
 
 #[test]
+fn wake_reuses_existing_lock_and_resumes_at_next_event() {
+    let s = Sandbox::new("lock-reuse");
+    let lock = s.0.join("progress.json.lock");
+    fs::write(&lock, "existing lock file").unwrap();
+    let first = s.send("first");
+    let second = s.send("second");
+    let args = [
+        "wake",
+        "demo",
+        "--thread",
+        "pr",
+        "--once",
+        "--cursor",
+        "progress.json",
+        "--after",
+        "0",
+        "--attempt-limit",
+        "2",
+    ];
+    assert_eq!(json(s.run(&args)), first);
+    assert_eq!(json(s.run(&args)), second);
+    assert_eq!(fs::read_to_string(lock).unwrap(), "existing lock file");
+}
+
+#[test]
 fn live_wake_ignores_old_room_self_and_wrong_targets() {
     let s = Sandbox::new("live");
     s.send("old");
@@ -838,4 +863,80 @@ fn upgrading_a_legacy_cursor_blocks_readers_that_ignore_budgets() {
     );
     s.send("must wait");
     assert!(s.run(&base).stdout.is_empty());
+}
+
+#[test]
+fn accepted_by_client_is_distinct_from_seen_and_late_reports_do_not_regress() {
+    let s = Sandbox::new("delivery");
+    let event = s.send("ack");
+    let id = event["id"].as_str().unwrap();
+    let read = || json(s.run(&["receipts", id]));
+    assert_eq!(read()["state"], "queued");
+    let (_server, url, client) = start_server(&s);
+    let post = |from| {
+        client
+            .post(format!("{url}/events/{id}/delivered"))
+            .json(&serde_json::json!({"from":from}))
+            .send()
+            .unwrap()
+    };
+    assert!(!post("agent.a").status().is_success());
+    let delivery: Value = post("agent.b").error_for_status().unwrap().json().unwrap();
+    assert_eq!(delivery, json(s.run(&["delivered", id])));
+    assert_eq!(delivery["target"]["kind"], "room");
+    assert_eq!(read()["state"], "delivered");
+    assert_eq!(read()["seen"], false);
+    s.run(&["seen", id]);
+    assert_eq!(read()["state"], "seen");
+    assert_eq!(read()["delivery"], delivery);
+    let late = s.send("late");
+    let id = late["id"].as_str().unwrap();
+    s.run(&["seen", id]);
+    assert_eq!(json(s.run(&["receipts", id]))["delivered"], false);
+    s.run(&["delivered", id]);
+    assert_eq!(json(s.run(&["receipts", id]))["state"], "seen");
+    let bad = client
+        .post(format!("{url}/events"))
+        .json(&serde_json::json!({
+            "room_id":"demo","meta":{"delivered_event_id":id}
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+}
+
+#[cfg(unix)]
+#[test]
+fn delivery_reporting_requires_explicit_client_success_and_never_reports_seen() {
+    let s = Sandbox::new("client-delivery");
+    let event = s.send("handoff");
+    let id = event["id"].as_str().unwrap();
+    let read = || json(s.run(&["receipts", id]));
+    let (_hub, url, _) = start_server(&s);
+    let run = |handler: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_switchboard"));
+        cmd.env("NO_PROXY", "*").args(["--server", &url]);
+        let mut cmd = s.configure(
+            cmd,
+            &[
+                "wake",
+                "demo",
+                "--once",
+                "--after",
+                "0",
+                "--report-delivered",
+            ],
+        );
+        finish(cmd.args(handler).spawn().unwrap())
+    };
+    assert!(!run(&[]).status.success());
+    assert!(!run(&["--", "sh", "-c", "cat >/dev/null; exit 1"])
+        .status
+        .success());
+    assert_eq!(read()["state"], "queued");
+    let ok = run(&["--", "cat"]);
+    assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(json(ok), event);
+    assert_eq!(read()["state"], "delivered");
+    assert_eq!(read()["seen"], false);
 }

@@ -7,7 +7,7 @@ own local program and session. Stopping the receiver stops automatic delivery.
 **Use a trusted local Switchboard.** Sender IDs are self-reported. Direct
 targets route events within room history and provide no confidentiality.
 Anyone able to post can prompt a subscribed agent and consume its quota.
-Keep tool approvals in place. The adapters include message content in the
+Keep tool approvals in place. The full-message adapters include message content in the
 receiving model's context, potentially sending it to the model provider.
 Codex and OpenCode prompts can also be visible in local process arguments.
 
@@ -221,8 +221,24 @@ switchboard wake project.demo --for agent.reviewer --thread pr17 \
 | --- | --- |
 | Stored | Switchboard returned an event ID for the sender’s write. |
 | Dispatched | A local handler exited successfully or JSONL was flushed. A queued session may still be busy. |
+| Delivered | The target client reported accepting the message. |
 | Seen | The addressed agent explicitly reports seeing the event. This is a self-reported claim. |
 | Completed | Look for a separate result and evidence of the work. |
+
+For handlers whose zero exit means client acceptance, opt into
+`wake --report-delivered`. This requires a handler. A failed dispatch
+records no receipt. After success the cursor advances before the
+delivery report. If reporting fails, inspect the client before any
+manual action. The listener never retries an accepted delivery just
+because a receipt was lost. A client can also report acceptance with
+`switchboard delivered EVENT_ID --from agent.reviewer`. Each receipt
+kind is idempotent and independent of the other.
+
+The `codex-notify` adapter queues a pointer to an event on a loopback HTTP
+hub and requests an explicit seen report after processing. Set
+`SWITCHBOARD_SERVER` to the same loopback URL as the receiver.
+`SWITCHBOARD_CODEX_BIN` selects a specific Codex executable.
+See the [Windows launcher](JAM.md#start-windows-notifications).
 
 No step grants approval. Seeing a message is optional and never automatic.
 For example, use the canonical ID from a direct message in the **same store**.

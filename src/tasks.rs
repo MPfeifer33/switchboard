@@ -1,4 +1,6 @@
 //! Thread-scoped task ownership and dependency handoffs.
+mod checkpoint;
+pub(crate) mod lifecycle;
 use crate::{
     default_display_name, event_from_row, event_select_sql, infer_identity_kind,
     is_sqlite_not_found, print_json, validate_id, validate_optional_id, AppState,
@@ -35,8 +37,14 @@ enum Action {
     Assign(Assignment),
     /// Change a task using the latest event ID as its revision.
     Update(Update),
+    /// Record a recovery checkpoint without changing the working task.
+    Checkpoint(checkpoint::Save),
     /// Show current tasks for a room or thread.
     List(Filter),
+    /// Inspect message delivery, owner progress and independent verification.
+    Lifecycle(Filter),
+    /// Confirm another party's completed task with independent evidence.
+    Verify(lifecycle::Verify),
 }
 
 #[derive(Debug, clap::Args, Serialize, Deserialize)]
@@ -55,6 +63,10 @@ struct Assignment {
     owner: String,
     #[arg(long)]
     title: String,
+    /// Queue a direct handoff now if all prerequisites are complete.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    notify: bool,
     /// Earlier task in this thread. Repeat for multiple prerequisites.
     #[arg(long)]
     #[serde(default)]
@@ -77,6 +89,10 @@ struct Update {
     expect: String,
     #[arg(long, value_parser = ["accepted", "working", "blocked", "review", "complete"])]
     status: String,
+    /// Latest checkpoint event ID when submitting checkpointed work for review.
+    #[arg(long, value_name = "EVENT_ID")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<String>,
     /// Explain this revision. Required when blocked.
     #[arg(long)]
     note: Option<String>,
@@ -114,6 +130,10 @@ struct Task {
     thread_id: String,
     event_id: String,
     updated_at: String,
+    #[serde(skip)]
+    assignment_event_id: String,
+    #[serde(skip)]
+    checkpoint: Option<checkpoint::Saved>,
 }
 
 impl Task {
@@ -124,6 +144,8 @@ impl Task {
             thread_id: event
                 .thread_id
                 .ok_or_else(|| anyhow!("task requires a thread"))?,
+            assignment_event_id: event.id.clone(),
+            checkpoint: None,
             event_id: event.id,
             updated_at: event.created_at,
         })
@@ -144,24 +166,35 @@ fn load(store: &Store, room: &str, thread: Option<&str>) -> Result<Board> {
     validate_optional_id(thread, "thread id")?;
     let sql = event_select_sql(
         "WHERE room_id=?1 AND thread_id IS NOT NULL AND (?2 IS NULL OR thread_id=?2)
-         AND event_type='task' AND target_kind='room' AND target_id=room_id
-         AND CASE WHEN json_valid(meta_json) THEN json_type(meta_json, '$.task_v1')='object' END
+         AND target_kind='room' AND target_id=room_id AND event_type IN ('task','status')
+         AND CASE WHEN json_valid(meta_json) THEN
+             (event_type='task' AND json_type(meta_json, '$.task_v1')='object') OR
+             (event_type='status' AND json_type(meta_json, '$.task_v1.checkpoint')='object') END
          ORDER BY seq",
     );
     let mut stmt = store.conn.prepare(&sql)?;
     let mut board = Board::new();
     for row in stmt.query_map(params![room, thread], event_from_row)? {
         let event = row?;
-        let record: Record = serde_json::from_value(event.meta["task_v1"].clone())?;
         let thread = event
             .thread_id
             .as_deref()
             .ok_or_else(|| anyhow!("missing thread"))?;
         let tasks = board.entry(thread.into()).or_default();
+        if event.event_type == "status" {
+            checkpoint::replay(tasks, event)?;
+            continue;
+        }
+        let record: Record = serde_json::from_value(event.meta["task_v1"].clone())?;
         // Writers predating the reserved marker could supply arbitrary metadata.
         // Fail closed on an invalid history instead of unlocking work from it.
         check_record(tasks, &event.sender.id, &record)?;
-        let task = Task::from_event(record, event)?;
+        let mut task = Task::from_event(record, event)?;
+        if let Some(old) = tasks.get_mut(&task.record.id) {
+            task.checkpoint = old.checkpoint.take();
+            task.assignment_event_id
+                .clone_from(&old.assignment_event_id);
+        }
         tasks.insert(task.record.id.clone(), task);
     }
     Ok(board)
@@ -231,6 +264,14 @@ fn assign(store: &Store, a: Assignment) -> Result<Task> {
     };
     check_record(&board, &a.from, &record)?;
     let task = append(store, &a.room_id, &a.thread_id, &a.from, record)?;
+    if a.notify && dependencies_complete(&board, &task.record) {
+        handoff(
+            store,
+            &task,
+            format!("Task {} assigned. Notification only.", task.record.id),
+            json!({"id":task.record.id,"assignment_event_id":task.event_id}),
+        )?;
+    }
     tx.commit()?;
     Ok(task)
 }
@@ -333,25 +374,30 @@ fn notify_dependents(store: &Store, board: &ThreadTasks, completed: &Task) -> Re
             "All dependencies for task {} are complete. Task status is unchanged. This is a notification only.",
             task.record.id
         );
-        let handoff = json!({
+        let data = json!({
             "id": task.record.id,
             "dependency_id": completed.record.id,
             "completion_event_id": completed.event_id
         });
-        store.insert_event(CreateEventRequest {
-            room_id: task.room_id.clone(),
-            thread_id: Some(task.thread_id.clone()),
-            event_type: Some("handoff".into()),
-            sender: Some(sender(store, "system.switchboard")?),
-            target: Some(TargetInfo {
-                kind: "agent".into(),
-                id: task.record.owner.clone(),
-            }),
-            text: Some(text),
-            body: None,
-            meta: Some(json!({"task_v1":handoff})),
-        })?;
+        handoff(store, task, text, data)?;
     }
+    Ok(())
+}
+
+fn handoff(store: &Store, task: &Task, text: String, data: Value) -> Result<()> {
+    store.insert_event(CreateEventRequest {
+        room_id: task.room_id.clone(),
+        thread_id: Some(task.thread_id.clone()),
+        event_type: Some("handoff".into()),
+        sender: Some(sender(store, "system.switchboard")?),
+        target: Some(TargetInfo {
+            kind: "agent".into(),
+            id: task.record.owner.clone(),
+        }),
+        text: Some(text),
+        body: None,
+        meta: Some(json!({"task_v1":data})),
+    })?;
     Ok(())
 }
 
@@ -370,6 +416,21 @@ fn update(store: &Store, u: Update) -> Result<Task> {
             old.event_id
         ))
     );
+    // A newer checkpoint can supersede the recovery plan without changing
+    // the task revision. Pin both under the same write lock at review.
+    if u.status == "review" {
+        ensure!(
+            u.checkpoint.as_deref() == checkpoint::current_id(old),
+            Conflict(
+                "refresh task lifecycle and supply the current --checkpoint for review".into()
+            )
+        );
+    } else {
+        ensure!(
+            u.checkpoint.is_none(),
+            "--checkpoint is only valid for review"
+        );
+    }
     let record = Record {
         status: u.status,
         note: u.note,
@@ -395,7 +456,7 @@ impl std::fmt::Display for Conflict {
 }
 impl std::error::Error for Conflict {}
 
-fn write(state: AppState, op: impl FnOnce(&Store) -> Result<Task>) -> Response {
+fn write<T: Serialize>(state: AppState, op: impl FnOnce(&Store) -> Result<T>) -> Response {
     let Ok(store) = state.store.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -417,10 +478,25 @@ async fn get_tasks(State(s): State<AppState>, Query(f): Query<Filter>) -> Respon
         .map(|tasks| ([(CACHE_CONTROL, "no-store")], Json(tasks)))
         .into_response()
 }
+async fn post_checkpoint(State(s): State<AppState>, Json(c): Json<checkpoint::Save>) -> Response {
+    write(s, |store| checkpoint::save(store, c))
+}
+async fn post_verify(State(s): State<AppState>, Json(v): Json<lifecycle::Verify>) -> Response {
+    write(s, |store| lifecycle::verify(store, v))
+}
+async fn get_lifecycle(State(s): State<AppState>, Query(f): Query<Filter>) -> Response {
+    crate::with_store(&s, |store| lifecycle::snapshot(store, &f))
+        .map(|rows| ([(CACHE_CONTROL, "no-store")], Json(rows)))
+        .into_response()
+}
+
 pub(crate) fn routes() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/tasks", get(get_tasks).post(post_assignment))
         .route("/tasks/update", post(post_update))
+        .route("/tasks/checkpoint", post(post_checkpoint))
+        .route("/tasks/verify", post(post_verify))
+        .route("/tasks/lifecycle", get(get_lifecycle))
 }
 
 pub(crate) fn run(args: Commands, transport: TransportMode, server: &str, db: &Path) -> Result<()> {
@@ -428,6 +504,17 @@ pub(crate) fn run(args: Commands, transport: TransportMode, server: &str, db: &P
         return match args.action {
             Action::Assign(a) => print_json(&assign(&Store::open(db)?, a)?, args.pretty),
             Action::Update(u) => print_json(&update(&Store::open(db)?, u)?, args.pretty),
+            Action::Checkpoint(c) => {
+                print_json(&checkpoint::save(&Store::open(db)?, c)?, args.pretty)
+            }
+            Action::Verify(v) => print_json(&lifecycle::verify(&Store::open(db)?, v)?, args.pretty),
+            Action::Lifecycle(f) => {
+                let conn = rusqlite::Connection::open_with_flags(
+                    db,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                print_json(&lifecycle::snapshot(&Store { conn }, &f)?, args.pretty)
+            }
             Action::List(f) => {
                 let conn = rusqlite::Connection::open_with_flags(
                     db,
@@ -448,6 +535,9 @@ pub(crate) fn run(args: Commands, transport: TransportMode, server: &str, db: &P
     let response = match args.action {
         Action::Assign(a) => client.post(url).json(&a),
         Action::Update(u) => client.post(format!("{url}/update")).json(&u),
+        Action::Checkpoint(c) => client.post(format!("{url}/checkpoint")).json(&c),
+        Action::Verify(v) => client.post(format!("{url}/verify")).json(&v),
+        Action::Lifecycle(f) => client.get(format!("{url}/lifecycle")).query(&f),
         Action::List(f) => client.get(url).query(&f),
     }
     .send()?;

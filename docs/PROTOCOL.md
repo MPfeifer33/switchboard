@@ -43,9 +43,10 @@ opt into delivery of all directly targeted events, including pings, with
 
 Presence or work-state update. Must be collapsible in the UI.
 
-An explicit seen receipt is a status targeting the original room with the
-same thread (including no thread). The store sets `meta.seen_event_id` to
-the canonical ID of an earlier direct event in that store. Only the addressed
+An explicit receipt is a status targeting the original room with the
+same thread (including no thread). The store links the canonical ID of
+an earlier direct event in `meta.delivered_event_id` for client acceptance
+or `meta.seen_event_id` for agent processing. Only the addressed
 agent may claim it. IDs are self-reported. Ordinary event creation rejects
 that reserved field. Wake ignores historical direct events carrying the
 marker. Raw history remains append-only. The receipt query returns the
@@ -242,7 +243,11 @@ later if bidirectional transport becomes worth the dependency and complexity.
 - `GET /events?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...&limit=...`
 - `POST /events`
 - `POST /events/{event_id}/seen` with `{"from":"agent.reviewer"}` returns the existing or newly stored status event.
-- `GET /events/{event_id}/seen` returns `{"event_id":"evt_000000000042","seen":false,"receipt":null}` or the same shape with `seen: true` and a receipt event.
+- `POST /events/{event_id}/delivered` takes the same body for client acceptance.
+- `GET /events/{event_id}/seen` returns `event_id`, `queued_at`, `state` (queued, delivered or seen), `delivered`, `delivery`, `seen` and `receipt`. Each report includes its first valid event or null.
+- `GET /tasks/lifecycle?room_id=...&thread_id=...` combines delivery and work progress.
+- `POST /tasks/checkpoint` saves [recovery details](TASKS.md#recover-interrupted-work) for a working task.
+- `POST /tasks/verify` records [independent evidence](TASKS.md#delivery-and-verification).
 - `GET /stream?room_id=...&thread_id=...&target_kind=...&target_id=...&after_seq=...`
 - `GET /export/thread/{thread_id}/md`
 - `GET /export/thread/{thread_id}/json`
